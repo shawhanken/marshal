@@ -65,6 +65,46 @@ def test_review_quorum_escalates_high_and_drops_lone_low():
     assert out["review_verdict"] == "escalate"
     assert len(out["escalate"]) == 1
     assert len(out["dropped"]) == 1
+    assert "member_keys" not in out
+
+
+def test_review_quorum_traces_each_input_to_its_group():
+    findings = [
+        {"file": "a.rs", "line": 21, "title": "same", "source": "spec", "severity": "mid"},
+        {"key": "separate", "title": "same", "severity": "high"},
+        {"file": "a.rs", "line": 16, "title": "same", "source": "correctness"},
+        {"title": "same"},
+    ]
+    proc = _run(["review-quorum", "--findings-json", json.dumps(findings), "--include-members"])
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["member_keys"] == [
+        out["confirmed"][0]["key"], "separate", out["confirmed"][0]["key"], out["dropped"][0]["key"],
+    ]
+    assert out["escalate"][0]["key"] == "separate"
+
+
+def test_review_claims_merges_distant_duplicates_and_keeps_split_claims_on_ballot():
+    def finding(ident, line, claim, source, severity):
+        return dict(id=ident, file="log.rs", line=line, claim=claim, source=source, severity=severity)
+
+    findings = [finding("a", 165, "companion missing", "correctness", "mid"),
+                finding("b", 173, "stale withdrawal", "tests", "high"),
+                finding("c", 76, "old writer clears new intent", "spec", "mid"),
+                finding("d", 300, "checkpoint too slow", "spec", "mid")]
+    proc = _run(["review-claims", "--findings-json", json.dumps(findings),
+                 "--groups-json", '[["c","b"],["a"],["d"]]'])
+    assert proc.returncode == 0, proc.stdout
+    claims = {item["key"]: item for item in json.loads(proc.stdout)}
+    assert claims["c"]["claim"] == findings[2]["claim"]
+    assert claims["c"]["members"] == ["c", "b"]
+    assert claims["c"]["locations"] == [
+        {"file": "log.rs", "line": 76}, {"file": "log.rs", "line": 173},
+    ]
+    assert claims["c"]["severity"] == "high"
+    assert claims["c"]["support"] == 2 and claims["c"]["route"] == "verify"
+    assert claims["a"]["status"] == "advisory" and claims["a"]["route"] == "verify"
+    assert claims["d"]["route"] == "advisory"
 
 
 def test_refute_lenses_cmd_returns_distinct_lenses():

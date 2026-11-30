@@ -46,3 +46,11 @@ tier 定**基集**(有序前缀):
    `complete` 只允许所有步骤、计划内命令、预定 lens 和外部扫描都已完成；缺失 lens、失败或不可用资源必须 `degraded`。外部扫描 `unavailable`/`degraded` 时省略 `findings`（或置 null），绝不能写成 `findings: 0`；只有实际完成的扫描才可记录整数 findings。两种 close 状态都必须使用 closure/scout/prove/invariant 四阶段和 open 时的计划；complete 还必须有 40/64 位十六进制 head/base/tree SHA、完整复现字段、argv/整数 exit_code/log_ref；pass 必须 exit 0 且无失败测试；关闭后不得重新写入。
 5. 也可叠加 `/code-review ultra`(云端多 agent)作为额外一路视角喂进 quorum;它需人触发/计费,**skill 自己拉不起**——拉不到就少一路并**显式标 degraded**,绝不假装跑过。
 - 如存活的高 severity 发现落在**已合并代码**,提议转流 C(棘轮)。
+
+## 实验选项：按独立主张复核
+
+回放冻结意见时，可以为每条可独立证伪的意见加上唯一字符串 `id` 和完整 `claim`。核对触发条件、出错的操作和后果，将三者一致的意见列在同一组。每组第一个 ID 指向能独立表达该主张的原文。难以判断等价时分别保留。
+
+    "$PY" -m marshal_core.cli review-claims --findings-json '<findings>' --groups-json '[["f2","f1"],["f3"]]'
+
+按输出的 `route` 派发。对每个 `verify` 的 `key`，各复核视角仅对代表原文投一票，所有定位均可作证据。用 `review-verify` 裁决，核对返回结果覆盖全部送审 key。报告中保留通过的代表原文，单列 `advisory`、缺票或仍存疑的项。若试验要判断受支持环境中的回归，各视角应回答同一个问题，并用被审版本的源码或契约说明触发条件是否受支持。

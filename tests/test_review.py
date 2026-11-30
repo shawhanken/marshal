@@ -1,10 +1,33 @@
+import pytest
+
 from marshal_core.review import (
     REFUTE_LENSES,
     aggregate_review,
     assign_refute_lenses,
+    plan_claim_review,
     ratchet_lenses,
     verify_findings,
 )
+
+
+@pytest.mark.parametrize("groups", [[], [["a"], []], [["b"]], [["a", "a"]], [["a"], ["a"]], ["a"]])
+def test_claim_partition_requires_each_id_exactly_once(groups):
+    with pytest.raises(ValueError):
+        plan_claim_review([{"id": "a", "claim": "first"}], groups)
+
+
+def test_claim_partition_rejects_duplicate_source_ids():
+    findings = [{"id": "same", "claim": claim} for claim in ("first", "second")]
+    with pytest.raises(ValueError, match="unique"):
+        plan_claim_review(findings, [["same"]])
+
+
+def test_distant_duplicate_claims_from_one_lens_do_not_add_quorum():
+    findings = [dict(id=id_, file="f", line=line, severity="low", claim="lost entry", source="spec")
+                for id_, line in [("a", 1), ("b", 20)]]
+    [item] = plan_claim_review(findings, [["b", "a"]])
+    assert (item["support"], item["route"]) == (1, "dropped")
+    assert plan_claim_review([], []) == []
 
 
 def _f(file, line, dim, sev, source, title="x"):

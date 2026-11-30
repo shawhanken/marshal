@@ -15,18 +15,12 @@ import uuid
 from pathlib import Path
 
 import yaml
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
 from marshal_core.config import db_url as _db_url, marshal_home as _marshal_home
-from marshal_core.knowledge.models import ensure_schema
-from marshal_core.knowledge.store import Store
 from marshal_core.onboard.estimate import estimate_cost
 from marshal_core.onboard.detect import detect_repo
-from marshal_core.onboard.report import tech_debt_signals
-from marshal_core.plangate.service import plan_review, isolated_store
 from marshal_core.review import (
-    aggregate_review, assign_refute_lenses, ratchet_lenses, verify_findings,
+    aggregate_review, assign_refute_lenses, plan_claim_review, ratchet_lenses, verify_findings,
 )
 from marshal_pack_cowboy.pack import CowboyPack
 
@@ -133,6 +127,10 @@ def _replace_skill_link(link: Path, source: Path) -> None:
 
 
 def _session():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from marshal_core.knowledge.models import ensure_schema
+
     engine = create_engine(_db_url())
     ensure_schema(engine)
     return sessionmaker(bind=engine)()
@@ -146,6 +144,46 @@ def _emit(obj) -> int:
 def _fail(msg: str) -> int:
     print(json.dumps({"error": msg}, ensure_ascii=False))
     return 1
+
+
+def cmd_impact_query(a) -> int:
+    from marshal_core.impact import query_revision
+    return _emit(query_revision(a))
+
+
+def cmd_impact_index(a) -> int:
+    from marshal_core.impact import index_revision
+    return _emit(index_revision(a))
+
+
+def cmd_impact(a) -> int:
+    from marshal_core.impact import impact
+    return _emit(impact(a, _PACK))
+
+
+def cmd_protocol_check(a) -> int:
+    from marshal_core.protocol_check import protocol_check
+    return _emit(protocol_check(a))
+
+
+def cmd_recovery_check(a) -> int:
+    from marshal_core.recovery import recovery_check
+    return _emit(recovery_check(a))
+
+
+def cmd_review_omissions(a) -> int:
+    from marshal_core.omissions import review_omissions
+    return _emit(review_omissions(a))
+
+
+def cmd_behavior_replay(a) -> int:
+    from marshal_core.behavior import behavior_replay
+    return _emit(behavior_replay(a))
+
+
+def cmd_assertion_replay(a) -> int:
+    from marshal_core.assertion_replay import assertion_replay
+    return _emit(assertion_replay(a))
 
 
 def cmd_classify(a) -> int:
@@ -266,10 +304,17 @@ def _normalize_zizmor(stdout: str):
 def cmd_review_quorum(a) -> int:
     # ③ 把多视角 review 发现聚合成 quorum 结论 (去重/计票/高危升 escalate)。
     return _emit(aggregate_review(json.loads(a.findings_json), quorum=a.quorum,
-                                  proximity=a.proximity))
+                                  proximity=a.proximity, include_members=a.include_members))
+
+
+def cmd_review_claims(a) -> int:
+    return _emit(plan_claim_review(json.loads(a.findings_json), json.loads(a.groups_json),
+                                   quorum=a.quorum, proximity=a.proximity))
 
 
 def cmd_review_verify(a) -> int:
+    from marshal_core.knowledge.store import Store
+
     # ③ 对抗式验证二段: 按 skeptic 投票裁决每条发现 (default-to-refute)。
     # --run-id: ⑧ 顺手把每条发现的裁决链落 review trace (不带则行为不变, 纯函数)。
     items = json.loads(a.votes_json)
@@ -334,6 +379,8 @@ def _optional_json_list(raw: str, field: str):
     return value
 
 def cmd_review_run_open(a) -> int:
+    from marshal_core.knowledge.store import Store
+
     # ⑧ 开一次 review trace run: 落 provenance, 返回 run_id 供后续 review-verify 关联。
     skill_rev = a.skill_rev or _detect_skill_rev()
     s = _session()
@@ -353,6 +400,8 @@ def cmd_review_run_open(a) -> int:
 
 def cmd_review_run_close(a) -> int:
     """Close a trace only after recording its reproducible evidence manifest."""
+    from marshal_core.knowledge.store import Store
+
     manifest = json.loads(a.evidence_json)
     s = _session()
     try:
@@ -364,6 +413,8 @@ def cmd_review_run_close(a) -> int:
 
 
 def cmd_review_run_show(a) -> int:
+    from marshal_core.knowledge.store import Store
+
     s = _session()
     try:
         return _emit(Store(s).review_run_snapshot(a.run_id))
@@ -372,6 +423,8 @@ def cmd_review_run_show(a) -> int:
 
 
 def cmd_finding_verdict(a) -> int:
+    from marshal_core.knowledge.store import Store
+
     # ⑧ 人类终审补录 — trace 数据的金标注出口。
     s = _session()
     try:
@@ -389,6 +442,8 @@ def cmd_refute_lenses(a) -> int:
 
 
 def cmd_review_lenses(a) -> int:
+    from marshal_core.knowledge.store import Store
+
     # ③ 发出聚焦 review 视角集 (name+prompt): pack review_plan (tier 基集 + 路径触发) +
     # security-hazard 视角 + 可选 ratchet 探针 (--ratchet-top N>0 = deep 模式)。让 review
     # 步确定性拿到 prompt, 不靠 skill 脑补;deep 据此 scout→prove。
@@ -422,6 +477,8 @@ def cmd_review_lenses(a) -> int:
 
 
 def cmd_ratchet_lenses(a) -> int:
+    from marshal_core.knowledge.store import Store
+
     # ③ (deep) 把逃逸历史投成定向 review 视角: 每个复发根因类 = 一条"是否重新引入"探针。
     s = _session()
     try:
@@ -505,6 +562,8 @@ def cmd_invariants(a) -> int:
 
 
 def cmd_ratchet_open(a) -> int:
+    from marshal_core.knowledge.store import Store
+
     s = _session()
     try:
         esc = Store(s).open_escape(
@@ -516,6 +575,8 @@ def cmd_ratchet_open(a) -> int:
 
 
 def cmd_ratchet_close(a) -> int:
+    from marshal_core.knowledge.store import Store
+
     if not a.spawned_check:
         return _fail("spawned_check is required to close an escape (棘轮纪律)")
     inv = json.loads(a.inv_json)
@@ -539,6 +600,8 @@ def cmd_ratchet_close(a) -> int:
 
 
 def cmd_gate_record(a) -> int:
+    from marshal_core.knowledge.store import Store
+
     gates = json.loads(a.evidence_json)
     s = _session()
     try:
@@ -553,6 +616,8 @@ def cmd_gate_record(a) -> int:
 
 
 def cmd_metrics(a) -> int:
+    from marshal_core.knowledge.store import Store
+
     # ⑦ 从知识核聚合方法论指标 (按需报告)。
     s = _session()
     try:
@@ -584,6 +649,8 @@ def _verify_anchor(inv, repo_root: Path) -> tuple[bool, str]:
 def cmd_reconcile_invariants(a) -> int:
     """Seed catalog invariants the demand-driven DB registry is missing, so every
     audited repo reads its real coverage instead of 0. Dry-run by default."""
+    from marshal_core.knowledge.store import Store
+
     import marshal_core.pr_inbox as pr_inbox
     defs = _PACK.all_invariant_defs()
     workspace = Path(a.workspace)
@@ -658,12 +725,16 @@ def _require_derive_paths(a):
 
 
 def cmd_concept_tree(a) -> int:
+    from marshal_core.plangate.service import isolated_store
+
     roots = _require_derive_paths(a)           # fail-fast on typo'd paths (Marshal N1)
     with isolated_store(a.concepts_dir, a.domain_pack, roots) as store:
         return _emit(store.concept_tree(a.domain_pack))
 
 
 def cmd_concept_list(a) -> int:
+    from marshal_core.plangate.service import isolated_store
+
     roots = _require_derive_paths(a)
     with isolated_store(a.concepts_dir, a.domain_pack, roots) as store:
         return _emit([{"id": c.id, "importance": c.importance, "confidence": c.confidence,
@@ -684,6 +755,9 @@ def cmd_onboard_detect(a) -> int:
 
 
 def cmd_onboard_report(a) -> int:
+    from marshal_core.onboard.report import tech_debt_signals
+    from marshal_core.plangate.service import isolated_store
+
     # 只读信号报告 → 隔离内存 DB(深审 F1: 不 mutate 共享缓存)。路径 typo 仍 fail-fast:
     # typo 的 concepts-dir/repo-root 会让 verify_anchors 全失败 → 每个高重要性概念被误报成
     # unanchored_high(报告头号债信号被静默反转)—— _require_derive_paths 已含该校验。
@@ -693,6 +767,8 @@ def cmd_onboard_report(a) -> int:
 
 
 def cmd_plan_cost(a) -> int:
+    from marshal_core.plangate.service import plan_review
+
     if not Path(a.touches).is_file():
         return _fail(f"--touches not a file: {a.touches}")
     with open(a.touches, encoding="utf-8") as f:
@@ -924,6 +1000,85 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="marshal")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    index = sub.add_parser("impact-index", help="Warm the Rust syntax index for a Git revision")
+    index.add_argument("--rebuild", action="store_true", help="re-extract all blobs at this revision")
+    index.set_defaults(func=cmd_impact_index)
+    ip = sub.add_parser("impact", help="Retrieve Rust review paths from two indexed Git revisions")
+    ip.add_argument("--repo", required=True, help="domain-pack repo name for scope")
+    ip.add_argument("--code-only", action="store_true", help="omit current pack knowledge for historical replay")
+    ip.add_argument("--base", required=True, help="exact comparison base, e.g. PR merge base")
+    ip.add_argument("--focus", default=".", help="seed paths under this scope-relative prefix")
+    ip.add_argument("--limit", type=int, default=12, help="max evidence paths per side")
+    ip.set_defaults(func=cmd_impact)
+    cache_root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    omissions = sub.add_parser("review-omissions", help="Locate unchanged files that may need a companion edit")
+    omissions.add_argument("--repo-root", required=True)
+    omissions.add_argument("--base", required=True)
+    omissions.add_argument("--head", default="HEAD")
+    omissions.add_argument("--scope", default=".", help="repo-relative scope for seeds and peers")
+    omissions.add_argument("--history", type=int, default=300, help="first-parent commits preceding the PR, including base")
+    omissions.add_argument("--signal", choices=("combined", "edit", "history"), default="combined")
+    omissions.add_argument("--limit", type=int, default=3)
+    omissions.add_argument("--cache", default=str(cache_root / "marshal" / "omission-history.sqlite3"))
+    omissions.set_defaults(func=cmd_review_omissions)
+    bp = sub.add_parser("behavior-replay", help="Replay portable writer contracts on two trusted Python revisions")
+    bp.add_argument("--repo-root", required=True)
+    bp.add_argument("--base", required=True)
+    bp.add_argument("--head", default="HEAD")
+    bp.add_argument("--package", required=True, help="repo-relative Python package directory or module file")
+    bp.add_argument("--base-package", help="package location at base if the PR moves the source")
+    bp.add_argument("--suite", required=True, help="local JSON file of named round-trip cases")
+    bp.add_argument("--writer", default="dumps", help="serialization function in the target module")
+    bp.add_argument("--factory", help="optional module function creating a mapping accepted by the writer")
+    bp.add_argument("--adapter", help="trusted local Python file exposing bind(module) -> writer")
+    bp.add_argument("--learn-bindings", action="store_true",
+                    help="replay supported calls from changed positive tests when changed functions went unobserved")
+    bp.add_argument("--call-bank", help="replay calls previously recorded by the Marshal pytest plugin")
+    bp.set_defaults(func=cmd_behavior_replay)
+    ar = sub.add_parser("assertion-replay", help="Compare original pytest expectations on two trusted package revisions")
+    ar.add_argument("--repo-root", required=True)
+    ar.add_argument("--base", required=True)
+    ar.add_argument("--head", default="HEAD")
+    ar.add_argument("--package", required=True, help="repo-relative Python package or module")
+    ar.add_argument("--tests", required=True, help="directory containing trusted pytest code and fixtures")
+    ar.add_argument("--test-file", action="append", help="restrict discovery to changed definitions in this file")
+    ar.add_argument("--test", action="append", help="replay a specific file::Class::test or file::test, even if unchanged")
+    ar.add_argument("--fixture-submodule", action="append", help="include locally available pinned test fixture submodule")
+    ar.add_argument("--test-graph", help="select passing base pytest items by their observed calls to changed functions")
+    ar.add_argument("--limit", type=int, default=4, help="maximum selected definitions per test revision")
+    ar.add_argument("--timeout", type=int, default=30, help="maximum seconds per pytest process")
+    ar.add_argument("--details", action="store_true", help="include the observations for every selected parameter case")
+    ar.set_defaults(func=cmd_assertion_replay)
+    iq = sub.add_parser("impact-query", help="Answer a focused Rust source question at one revision")
+    iq.add_argument("--symbol", required=True, help="symbol name or qualified suffix")
+    iq.add_argument("--relation", required=True,
+                    choices=["definition", "callers", "callees", "field-users", "tests", "member",
+                             "state-flow"])
+    iq.add_argument("--member", help="exact field/variant for member, or variable, field or operation for state-flow")
+    iq.add_argument("--path", help="exact repo-relative definition file for disambiguation")
+    iq.add_argument("--limit", type=int, default=5)
+    iq.set_defaults(func=cmd_impact_query)
+    pc = sub.add_parser("protocol-check", help="Explore mixed generations after concurrent Rust saves")
+    pc.add_argument("--base", required=True, help="exact comparison base, e.g. PR merge base")
+    pc.add_argument("--limit", type=int, default=5, help="maximum hypotheses to show")
+    pc.set_defaults(func=cmd_protocol_check)
+    rc = sub.add_parser("recovery-check", help="Exercise repository-declared restart properties on a Git diff")
+    rc.add_argument("--repo-root", required=True)
+    rc.add_argument("--base", required=True)
+    rc.add_argument("--head", default="HEAD")
+    rc.add_argument("--contract", default=".marshal/recovery.toml", help="repo-relative contract path")
+    rc.add_argument("--contract-ref", help="immutable contract source for both sides (defaults to base)")
+    rc.add_argument("--driver", required=True, help="local probe driver, executable or Python file")
+    rc.add_argument("--cache", default=str(cache_root / "marshal" / "rust-impact.sqlite3"),
+                    help="impact index used for optional Rust entry points")
+    rc.add_argument("--max-cuts", type=int, default=32, help="maximum observed checkpoints per side")
+    rc.set_defaults(func=cmd_recovery_check)
+    for cmd in (index, ip, iq, pc):
+        cmd.add_argument("--repo-root", required=True, help="repository checkout root")
+        cmd.add_argument("--head", default="HEAD")
+        cmd.add_argument("--scope", default=".", help="repo-relative component root")
+        cmd.add_argument("--cache", default=str(cache_root / "marshal" / "rust-impact.sqlite3"))
+
     c = sub.add_parser("classify")
     c.add_argument("--repo", required=True)
     c.add_argument("--paths", nargs="*", default=[])
@@ -952,7 +1107,18 @@ def build_parser() -> argparse.ArgumentParser:
     rq.add_argument("--quorum", type=int, default=2)
     rq.add_argument("--proximity", type=int, default=10,
                     help="merge same-file findings within N lines (0 = exact-line only)")
+    rq.add_argument("--include-members", action="store_true",
+                    help="return member_keys with one group key per finding in input order")
     rq.set_defaults(func=cmd_review_quorum)
+
+    rc = sub.add_parser("review-claims", help="plan one vote per independently testable claim")
+    rc.add_argument("--findings-json", required=True)
+    rc.add_argument("--groups-json", required=True,
+                    help="partition of finding ids, with the representative first in each list")
+    rc.add_argument("--quorum", type=int, default=2)
+    rc.add_argument("--proximity", type=int, default=10,
+                    help="original quorum proximity used to preserve existing verification coverage")
+    rc.set_defaults(func=cmd_review_claims)
 
     rv = sub.add_parser("review-verify")
     rv.add_argument("--votes-json", dest="votes_json", required=True)

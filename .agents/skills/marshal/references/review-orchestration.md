@@ -47,3 +47,11 @@ tier 定**基集**(有序前缀):
 4. 最终汇入流 A 第 5 步:用 `review-verify` 的 `verdict` 与 `survived`(`killed` 不再上报,但**误报回流改进对应视角 prompt**,误报≠逃逸不进棘轮)。
 5. 必须等待全部预定 lens 返回再聚合。任何 lens 崩溃或超时都标 `degraded(lens-incomplete)`,verdict 至少 escalate。
 - 如存活的高 severity 发现落在**已合并代码**,提议转流 C(棘轮)。
+
+## 实验选项：按独立主张复核
+
+回放冻结意见时，可以为每条可独立证伪的意见加上唯一字符串 `id` 和完整 `claim`。核对触发条件、出错的操作和后果，将三者一致的意见列在同一组。每组第一个 ID 指向能独立表达该主张的原文。难以判断等价时分别保留。
+
+    "$PY" -m marshal_core.cli review-claims --findings-json '<findings>' --groups-json '[["f2","f1"],["f3"]]'
+
+按输出的 `route` 派发。对每个 `verify` 的 `key`，各复核视角仅对代表原文投一票，所有定位均可作证据。用 `review-verify` 裁决，核对返回结果覆盖全部送审 key。报告中保留通过的代表原文，单列 `advisory`、缺票或仍存疑的项。若试验要判断受支持环境中的回归，各视角应回答同一个问题，并用被审版本的源码或契约说明触发条件是否受支持。

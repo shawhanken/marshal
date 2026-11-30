@@ -88,7 +88,8 @@ python -m marshal_core.cli <command> [options]
 | `classify --repo node --paths ...` | Risk-classify a change, emitting `high` / `mid` / `low` and review dimensions |
 | `ci-scan --paths .github/workflows/ci.yml` | Audit GitHub Actions workflows with `zizmor`; degrades to an `escalate` signal when the tool is missing |
 | `invariants --repo node --paths ...` | List the invariants that apply to this change, with their runnable commands |
-| `review-quorum --findings-json ...` | Aggregate multi-perspective review findings — low-confidence noise is dropped, high-severity conclusions are escalated |
+| `review-quorum --findings-json ... [--include-members]` | Aggregate findings across review perspectives. To trace each original finding through aggregation and verification, request `member_keys`. Its entries correspond to the findings in input order. |
+| `review-claims --findings-json ... --groups-json ...` | Experimental replay of one vote per failure mechanism. Supply atomic findings with unique string `id` and `claim`, plus a partition such as `[["f2","f1"],["f3"]]`. Put equivalent triggers, failed operations and consequences in the same group. The first ID supplies the wording and ballot key. Reviewers vote once on each `verify` claim with `review-verify`; keep `advisory` claims visible separately. Any member previously routed to verification keeps the representative on the ballot. |
 | `review-verify --votes-json ...` | Adjudicate each finding with a skeptic vote; with `--run-id` (+ optional `--findings-json`), also record each finding's adjudication chain into the review trace |
 | `review-run-open --change-ref ... --host ... --model ...` | Open a review-trace run: record who (host/model/skill git rev) reviewed what; returns the `run_id` to pass to `review-verify` |
 | `review-run-close --run-id ... --status complete\|degraded --evidence-json ...` | Close a trace with a reproducible evidence manifest; `complete` is rejected while a lens, command, or external scan is unresolved |
@@ -127,6 +128,360 @@ python -m marshal_core.cli ratchet-open \
   --desc "encoding roundtrip missed malformed CBOR" \
   --root-cause determinism-gap
 ```
+
+### Rust impact index (CBFS pilot)
+
+Warm a local baseline after updating the checkout's refs. The index reads committed
+Git blobs, including manifests, without checking out or building the target code.
+
+```sh
+python -m marshal_core.cli impact-index --repo-root /path/to/core --scope cbfs --head HEAD
+python -m marshal_core.cli impact --repo-root /path/to/core --scope cbfs --repo cbfs \
+  --base "$MERGE_BASE_SHA" --head "$PR_HEAD_SHA" --focus erasure --limit 12
+```
+
+For interactive review, query a specific symbol at the side of the diff you are
+investigating. For example, `impact-query --repo-root /path/to/core --scope cbfs
+--head "$PR_HEAD_SHA" --relation callers --symbol encode` returns candidate call
+sites and line excerpts. Use `--path` to disambiguate definitions. The relations
+are `definition`, `callers`, `callees`, `tests` (direct calls from indexed tests),
+`field-users` (pass the producer function to find field reads of its bound return value) and `member` (add
+`--member FIELD` to inspect matching fields and variants in a struct or enum).
+The response reports the number of matching definitions and whether the result
+limit was reached. Trait declarations are indexed. Call sites can follow declared
+library modules, grouped or renamed imports, and local Cargo path dependencies.
+For a chain like `T::new().finish()`, the index checks that the inherent factory
+returns `Self` and finds the inherent method on the same type in that file. Look
+up general receiver dispatch, re-exports and macro-generated calls in source.
+
+To inspect state at a write, query the containing function and focus on the actual
+operation or variable from the diff. For example:
+
+```sh
+python -m marshal_core.cli impact-query --repo-root /path/to/core --scope cowchat-server \
+  --head "$PR_HEAD_SHA" --relation state-flow --symbol checkpoint_later --member checkpoint
+```
+
+Each candidate shows a call or assignment, the lexical bindings of its inputs,
+nearby suspension points or guards, and source locations. For an input derived
+from a direct `self` field, the query can also show other methods assigning that
+field in inherent implementations in the same file. Resolved direct calls can
+link to a callee or return a caller site. Check the cited source for ownership
+changes, branch feasibility, later assignments and failure paths. An empty or
+truncated result may need a text search. Function evidence is built on first
+query and cached by Git blob, qualified symbol, line and analyzer version.
+
+An experimental checker uses the same index to explore two concurrent Rust
+writers. Give it the diff endpoints. It follows a changed write expression or a
+direct call in a changed function, including calls across declared binary modules.
+
+```sh
+python -m marshal_core.cli protocol-check --repo-root /path/to/core --scope cowchat-server \
+  --base "$MERGE_BASE_SHA" --head "$PR_HEAD_SHA"
+```
+
+The first rule looks for a function with two separate saves on distinct
+`Path` or `PathBuf` parameters and another function in the same file and
+module that reads both parameter names. It enumerates all six orders in
+which two writers can complete these saves. The JSON includes the write and
+read locations, changed caller, final values and an interleaving for each
+mixed outcome. `observed` records whether this source pattern occurs on the
+base, the head or both. Renaming paths, symbols or parameters can change that
+classification. Check the persistence operations, shared locks, retry logic
+and recovery contract before promoting a hypothesis to a finding.
+Branch-dependent writes, aliases and reads through wrappers can escape this
+rule. The command runs locally without model calls and is opt-in.
+
+For a standalone CBFS checkout use `--scope .`. Set the exact merge base for a PR.
+`--focus` restricts the changed files that seed a query. The index still searches
+for callers elsewhere in the component. A new revision reuses parsed Rust blobs
+by object ID and relinks the component. Focused queries use SQLite indexes on the
+symbol name and incoming or outgoing endpoint. The full graph is stored for diff traversal.
+An existing scheduled job can call `impact-index` on the updated integration ref;
+`--rebuild` re-extracts that revision from Git. The SQLite cache defaults to
+`$XDG_CACHE_HOME/marshal/rust-impact.sqlite3` (under `~/.cache` by default).
+Use `--cache PATH` to isolate a benchmark or disposable cache.
+
+To replay the six AACR-Bench navigation questions, run
+`python scripts/bench_rust_navigation.py --linera /path/to/linera-protocol --hyperswitch /path/to/hyperswitch`
+in the Marshal environment with both checkouts containing the pinned PR heads.
+The script checks the exact source locations and measures five warm CLI queries per question.
+
+For a blinded PR experiment, `python scripts/bench_review_evidence.py TRIAL ARM CASE brief`
+prints the reviewer's instructions. Supply a local `TRIAL/manifest.json` with one entry per
+case (`repo`, `scope`, pinned `base` and `head`, `diff_sha256` and `parts` as described in the
+script). Each arm gets the same diff and a budget of six source lookups. The experiment can
+vary the question prompt and graph access independently, or require a first graph query.
+The per-case JSONL records each returned excerpt, any immediate change of judgment, and
+the lookup IDs cited by the frozen findings.
+
+Read each path from its named seed, following the listed edges in either direction.
+Each edge includes the source line and an excerpt at that side's SHA.
+`call` links a spelled call to a candidate function, `construct` links a struct
+literal to its declaration, and `field` links the reader of a local result field
+to the function that produced the binding. The last relation is a syntactic
+approximation. Resolve important paths against the cited source. Changed symbol
+counts, unmapped ranges, unresolved references, parse errors and budget limits
+indicate where manual closure building is still needed. Review build features,
+macro expansion and dependencies outside the indexed component separately.
+Stored snapshots accumulate with the revisions indexed. The cache is disposable.
+
+The current domain pack adds applicable contracts, invariant IDs and candidate test
+locations on each revision. Use `--code-only` to omit current pack knowledge during
+historical replay. The index supplies review context; gate verdicts still require
+the normal checks.
+
+### Recovery properties
+
+An audited repository can keep restart properties in `.marshal/recovery.toml`.
+Marshal runs the same property and driver against both revisions. Its own property
+checks that a partially written batch of review findings recovers atomically and
+that retrying leaves exactly one copy of each finding.
+
+```sh
+python -m marshal_core.cli recovery-check --repo-root . \
+  --base "$MERGE_BASE_SHA" --head "$PR_HEAD_SHA" --driver .marshal/review_findings.py
+```
+
+The default contract comes from the base commit. To try a newly added contract or
+replay older code, set `--contract-ref` to the commit containing the property.
+Both sides then use that revision's assertions. The JSON identifies the contract
+SHA and any change to its path. Each `[[property]]` declares an `id`, expected
+scalar observations, and literal paths or directory prefixes to watch. For Rust,
+an optional `rust_entry = {scope="crate", path="crate/src/lib.rs", symbol="resume"}`
+also triggers on edited functions reached through indexed callers or callees.
+The evidence includes the call chain. An ambiguous or missing entry triggers a
+component-level check on Rust changes. Include watch paths for dependencies the
+syntax index cannot resolve.
+
+Supply a trusted local driver explicitly and run tests of PR code on a disposable
+worker. Python drivers use Marshal's interpreter. The driver receives
+`MARSHAL_REPO_ROOT`, `MARSHAL_REVISION`, `MARSHAL_PROPERTY` and `MARSHAL_BUILD`.
+
+- `prepare` reads the indicated Git revision and builds the probe in `MARSHAL_BUILD`.
+- `exercise 0` runs the uninterrupted workload in a fresh directory, printing one
+  JSON string per observed checkpoint. `exercise N` repeats the workload and exits
+  immediately with code 86 after printing checkpoint N. Repeated names are allowed.
+- `recover` starts in a fresh process in that trial's directory, reopens the
+  durable state, performs any retry required by the property and prints its JSON
+  observations. The SQLite example uses real commit and insert events.
+
+Marshal validates the uninterrupted control, checks each replayed prefix, and
+reports the shortest observed failing prefix. A field already broken by the
+uninterrupted retry appears in `control_mismatches`. The same trials still
+check fields whose controls passed, and the witness names the failed assertions.
+`satisfied_at_tested_cuts` covers only the instrumented process-exit boundaries.
+Properties with unmet controls and no crash-specific witness, unsupported
+revisions and over-budget traces report `inconclusive`. Read each property's
+`comparison` and side results when consuming the JSON. A successful CLI exit
+indicates that a report was produced. See the [contract](.marshal/recovery.toml)
+and [driver](.marshal/review_findings.py).
+
+To reproduce the CBFS parameter-validation case, use a checkout containing its
+original history. Run the second command with `--scope . --focus erasure --code-only`,
+head `36917c6cd3fae3142aab1ace37f4d0ff1f512adf` and base
+`4b825dc642cb6eb9a060e54bf8d69288fbee4904` (the empty Git tree for this
+root commit). The returned paths include the calls from both `encode` and
+`decode` into the parameter validator. Compare the original source evidence to
+the later fix `92c9f8b19f43b2c76a7af9e03fba50f7e7ceefab` after retrieval.
+
+### Looking for a missing companion edit
+
+`review-omissions` suggests unchanged source files to inspect. It skips
+conventional test and fixture paths. It uses a PR's base and head and reads
+committed Git objects without building the target.
+
+```sh
+python -m marshal_core.cli review-omissions --repo-root /path/to/repo \
+  --base "$MERGE_BASE_SHA" --head "$PR_HEAD_SHA" --limit 3
+```
+
+The `history` evidence names a changed file, how often the two paths previously
+changed together, and example commits. The default window ends at the base and
+covers 300 first-parent commits. It skips transactions with over 40 changed
+paths. Co-edits need at least three supporting commits, a conditional frequency
+of 40% and 1.5 times the peer's baseline frequency. Commit path lists are cached
+by commit and parent, so later PRs can reuse history.
+
+The `edit` evidence shows a small patch at the source and the head line where
+another file still has the pre-change code. Matching ignores surrounding
+whitespace on each line. Added lines need a matching pair of adjacent old
+lines. The combined ranking gives matching code priority and uses co-edit
+history to order the leads. Compare the responsibilities of both sites before
+using a candidate as a finding. Differences in semantics, intentionally
+independent implementations and test code embedded in production files can all
+produce misleading matches.
+
+Use `--signal history` or `--signal edit` to run either technique alone, and
+`--scope` to restrict both seeds and candidates. For text matching the command
+examines up to 48 modified regular files, 32 edits and 96 candidate files, with
+a 1 MiB size limit per blob. The `coverage` counts and excerpt truncation flags
+help interpret an empty or incomplete result. New and deleted files can seed
+historical queries; text comparisons require a file on both sides.
+
+### Replaying a behavior learned from another repository
+
+`behavior-replay` checks whether a Python writer preserves named inputs through
+an independent standard-library reader. A suite carries JSON mappings, case IDs,
+and a reader (`toml` or `json`). The [TOML writer suite](.marshal/toml-writer.json)
+includes the original fix for two cases. Other entries explore related inputs.
+Use this command on trusted revisions. The subprocess executes the selected
+Python sources and any explicit local adapter with the current user's permissions.
+
+```sh
+python -m marshal_core.cli behavior-replay --repo-root /path/to/toml \
+  --base "$BASE_SHA" --head "$HEAD_SHA" --package toml \
+  --suite .marshal/toml-writer.json
+```
+
+Each side gets a temporary copy of the selected Git package's Python files and
+a fresh interpreter with the standard library. The default entry point is
+`dumps(mapping)`. Use `--factory document` when the writer requires its own
+mapping type, or supply a trusted `--adapter` file whose `bind(module)` returns
+a function from a case mapping to serialized text. Resolve optional entry
+points in `bind` so the output can distinguish an unavailable API from a failing
+case. Use `--base-package` when a PR moves a package.
+
+Replay runs when the PR touches the bound package. The result distinguishes
+new, fixed and pre-existing failures, records executed changed lines and their
+call chains, and reports import or binding failures separately. Coverage lists
+changed function definitions in which the probe never observed a changed line.
+It covers calls made while constructing and serializing the input. A bound package
+with external runtime dependencies can yield an inconclusive result. The
+evidence covers the specified public entry point, interpreter and inputs.
+
+Add `--learn-bindings` to try public writer calls found in changed Python
+tests when the default run misses a changed function. Marshal reads the test
+AST from the pinned head. It recognizes equality assertions with simple
+fixtures, literal options, exported zero-argument constructors, and a single
+pathlib value nested in a fixture. It records the test file, line, arguments
+and fixture shape. It executes the bound writer in the existing trusted
+revision worker. Test modules are only parsed.
+
+Each binding must first round-trip its original example on the revision being
+tested. Marshal then reuses the suite's mappings, or substitutes its string
+values at the typed fixture position. The output retains the default result,
+the newly reached changed functions and the before/after comparisons. A
+failure on a head-only API is marked `head_failure_uncompared`. Marshal retries
+the first prioritized failure that reached an uncovered function in a fresh
+head process and reports whether it reproduced. A round-trip mismatch still
+needs checking against the option's intended semantics.
+
+Discovery examines up to 32 changed test files of at most 256 KiB each and
+tries up to four bindings, with up to 64 distinct strings per typed position.
+Decorated tests, dynamic setup and unsupported expressions can leave gaps.
+Use the explicit `--adapter` for custom binding logic.
+
+#### Reusing calls from an existing pytest job
+
+In a trusted checkout with Marshal available in the test interpreter, add the
+recorder to the existing pytest invocation. Keep the JSON output as a CI
+artifact. The package path is relative to the repository root.
+
+```sh
+python -m pytest -p marshal_core.behavior_record \
+  --marshal-package src/mywriter --marshal-writer dumps --marshal-reader toml \
+  --marshal-call-bank "$ARTIFACT_DIR/writer-calls.json" tests/test_write.py
+
+python -m marshal_core.cli behavior-replay --repo-root /path/to/repo \
+  --base "$BASE_SHA" --head "$HEAD_SHA" --package src/mywriter \
+  --suite .marshal/toml-writer.json --call-bank "$ARTIFACT_DIR/writer-calls.json"
+```
+
+The recorder observes calls through the selected public export on the main
+pytest thread. It saves small test inputs, literal keyword options, and string
+tuple options when the independent reader recovers the input and all three
+pytest phases pass. A bank holds up to 16 examples. It can preserve one pathlib
+value or importable `str` subclass in an input, including at the root. It
+records the defining Git blob for a custom class. Replay loads that helper
+only when its file matches on the compared side. Dependencies still need to be
+available in the isolated interpreter. Treat the artifact as test data and
+use trusted sources, including the recorded type's defining module.
+
+Capture uses a single-process pytest session, committed package sources, and
+tests whose source matches the capture commit. The plugin only needs pytest,
+the Python standard library and the Marshal source on its import path.
+References to a writer bound before the recorder starts can escape observation.
+The artifact identifies the module, reader, writer and capture commit. Replay
+accepts a successful capture from an ancestor of the base or the exact head.
+It runs the original examples and applicable suite variations on both sides,
+including when the default suite already reached the changed function. Look at
+`recorded_calls.bindings[].control_comparison` for original-example regressions
+and `fresh_control_reproduced` for their isolated head recheck.
+
+#### Replaying the original pytest assertion
+
+Use `assertion-replay` when a behavior depends on a sequence of calls or on
+an exact expectation such as serialized key order. This opt-in command runs
+committed tests and conftests as Python code. Use a trusted checkout and an
+interpreter with pytest and the project's test dependencies installed.
+
+```sh
+python -m marshal_core.cli assertion-replay --repo-root /path/to/repo \
+  --base "$BASE_SHA" --head "$HEAD_SHA" --package src/mywriter --tests tests
+```
+
+Marshal selects changed test functions and their counterparts, including
+deleted tests. Each test revision keeps its original fixtures, input files,
+construction steps and assertions while running against both package revisions.
+For a code-only change, supply a known expectation with
+`--test tests/test_write.py::test_key_order`. Use repeated `--test-file` to
+focus automatic selection. Each distinct pairing starts in a fresh temporary
+directory built from regular Git blobs. A directional pass/fail result gets a
+second run of both sides. Identical pairings within the same pass share a result.
+
+| Reproduced comparison | Review question |
+| --- | --- |
+| `prior_contract_changed` | An original test passed on base and failed on head while the pair exercised a changed package line. Does the PR intend to break that expectation? |
+| `head_contract_distinguishes` | A head test failed on base and passed on head while the pair exercised a changed line. Does this witness the stated fix or an added capability? |
+| `unattributed_difference` | The test changed outcome. Which production path accounts for it? |
+| `unstable` or `inconclusive` | Inspect the retry, collection, fixture or dependency conditions before drawing a conclusion. |
+
+The JSON gives both commits, comparison counts, session timings and up to eight
+examples. Directional examples carry the pytest node ID, test blob and lines,
+the original test excerpt, failure message and observed changed lines. Use
+`--details` for every parameter case. Default discovery selects up to four
+definitions per test revision. Tests referenced only through shared helper or
+fixture changes need an explicit selector. The snapshot stages the selected
+package, test directory and ancestor test setup. Project-level pytest options,
+auto-loaded third-party plugins, external data and symlinks are
+outside this execution model. A test-only or setup failure can therefore need
+rechecking in the project's CI environment.
+
+A test suite that reads a fixture submodule can pass
+`--fixture-submodule tests/fixtures`. Initialize that submodule locally first.
+Replay reads its regular files at the gitlink commit pinned by the test revision.
+
+#### Finding old assertions through baseline CI
+
+Enable the recorder on a passing, single-process pytest job in the baseline
+checkout. Save the JSON artifact under the base commit SHA. Marshal can reuse
+it across PRs compared with that base.
+
+```sh
+python -m pytest -p marshal_core.assertion_record \
+  --marshal-graph-package src/mywriter --marshal-graph-tests tests \
+  --marshal-test-graph "$ARTIFACT_DIR/test-graph.json" tests
+
+python -m marshal_core.cli assertion-replay --repo-root /path/to/repo \
+  --base "$BASE_SHA" --head "$HEAD_SHA" --package src/mywriter --tests tests \
+  --test-graph "$ARTIFACT_DIR/test-graph.json" --limit 4
+```
+
+The graph links an exact passing pytest item, including its parameter ID, to
+the Python functions it executed on the pytest thread during its test body.
+Capture uses committed sources, tests and tracked configuration. Fixture
+setup, subprocesses, background threads and native code are outside its
+coverage. Keep the artifact outside the package and test directories.
+
+Graph replay runs original base tests on both code versions. It matches diff
+hunks to enclosing functions, including pure insertions within an existing
+function. The selection first covers distinct changed functions, then spreads
+remaining slots across different assertions and observed sets of calls. The limit counts
+individual pytest items. The output identifies the selected nodes, matched
+functions and candidate count. The later line traces show which changed lines
+actually ran. New functions with no previous callers in the graph and behavior
+that the old assertions never checked can still escape detection.
 
 ## Concept registry & plan gate
 

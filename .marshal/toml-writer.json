@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "reader": "toml",
+  "cases": [
+    {
+      "id": "control",
+      "input": {
+        "title": "release",
+        "jobs": 2,
+        "enabled": true
+      }
+    },
+    {
+      "id": "literal-key",
+      "input": {
+        "build.mode": "fast"
+      },
+      "source_fix": "https://github.com/python-poetry/tomlkit/commit/9cd5414b169812bb04106f4dbb305cdf9ad239a0"
+    },
+    {
+      "id": "literal-table",
+      "input": {
+        "build.mode": {
+          "value": 1
+        }
+      }
+    },
+    {
+      "id": "nested-literal-table",
+      "input": {
+        "outer": {
+          "build.mode": {
+            "flag": true
+          }
+        }
+      }
+    },
+    {
+      "id": "literal-table-array",
+      "input": {
+        "build.mode": [
+          {
+            "value": 1
+          },
+          {
+            "value": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "string-escape",
+      "input": {
+        "value": "\\e◦\r"
+      },
+      "source_fix": "https://github.com/python-poetry/tomlkit/commit/4a6e0d1f37434a8668df2d20e378d882f42c9b6a"
+    },
+    {
+      "id": "quoted-key",
+      "input": {
+        "x\"y": 1
+      }
+    },
+    {
+      "id": "backslash-table",
+      "input": {
+        "x\\y": {
+          "v": 1
+        }
+      }
+    }
+  ]
+}

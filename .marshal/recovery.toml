@@ -1,0 +1,9 @@
+version = 1
+
+[[property]]
+id = "review-finding-batch-retry"
+watch = ["src/marshal_core/cli.py", "src/marshal_core/review.py", "src/marshal_core/knowledge", ".marshal/review_findings.py"]
+[property.expect]
+whole_batch_before_retry = true
+first_copies_after_retry = 1
+second_copies_after_retry = 1

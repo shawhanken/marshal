@@ -173,7 +173,7 @@ def _cluster_keys(findings: list[dict], proximity: int) -> list[str]:
 
 
 def aggregate_review(findings: list[dict], quorum: int = 2,
-                     proximity: int = 10) -> dict:
+                     proximity: int = 10, *, include_members: bool = False) -> dict:
     """把多视角发现聚合成 review 结论。
 
     每条 finding: {key? | file,line,dimension, severity(low|mid|high), source, title}.
@@ -232,9 +232,72 @@ def aggregate_review(findings: list[dict], quorum: int = 2,
     advisory = [g for g in out_groups if g["status"] == "advisory"]
     dropped = [g for g in out_groups if g["status"] == "weak"]
     verdict = "escalate" if escalate else "pass"
-    return {"groups": out_groups, "escalate": escalate,
-            "confirmed": confirmed, "advisory": advisory, "dropped": dropped,
-            "review_verdict": verdict}
+    result = {"groups": out_groups, "escalate": escalate,
+              "confirmed": confirmed, "advisory": advisory, "dropped": dropped,
+              "review_verdict": verdict}
+    if include_members:
+        result["member_keys"] = key_for
+    return result
+
+
+def plan_claim_review(findings: list[dict], groups: list[list[str]], *,
+                      quorum: int = 2, proximity: int = 10) -> list[dict]:
+    """Route a supplied partition of atomic findings. The first ID is the text put to a vote."""
+    if not isinstance(findings, list) or not isinstance(groups, list):
+        raise ValueError("findings and claim groups must be lists")
+    by_id = {}
+    for finding in findings:
+        if not isinstance(finding, dict):
+            raise ValueError("each finding must be an object")
+        ident = finding.get("id")
+        if not isinstance(ident, str) or not ident.strip() or ident in by_id:
+            raise ValueError(f"expected a unique non-empty finding id, got {ident!r}")
+        if not isinstance(finding.get("claim"), str) or not finding["claim"].strip():
+            raise ValueError(f"missing claim for {ident}")
+        by_id[ident] = finding
+
+    members = {}
+    representative = {}
+    for ids in groups:
+        if not isinstance(ids, list) or not ids:
+            raise ValueError("each claim group must be a non-empty list of finding ids")
+        for ident in ids:
+            if not isinstance(ident, str) or ident not in by_id or ident in representative:
+                raise ValueError(f"unknown or repeated finding in claim groups: {ident!r}")
+            representative[ident] = ids[0]
+        members[ids[0]] = ids
+    missing = by_id.keys() - representative.keys()
+    if missing:
+        raise ValueError(f"missing findings in claim groups: {sorted(missing)}")
+
+    # Splitting a mixed group must never allow a formerly contested claim to bypass verification.
+    previous = aggregate_review(findings, quorum, proximity, include_members=True)
+    needs_vote = {g["key"] for g in previous["confirmed"] + previous["escalate"]}
+    retained = {
+        representative[f["id"]]
+        for f, k in zip(findings, previous["member_keys"], strict=True) if k in needs_vote
+    }
+    keyed = [dict(f, key=representative[f["id"]]) for f in findings]
+    regrouped = aggregate_review(keyed, quorum, proximity)
+    claims = []
+    for group in regrouped["groups"]:
+        key = group["key"]
+        first = by_id[key]
+        route = "verify"
+        if key not in retained and group["status"] in ("advisory", "weak"):
+            route = "advisory" if group["status"] == "advisory" else "dropped"
+        locations = []
+        for ident in members[key]:
+            finding = by_id[ident]
+            if _has_loc(finding):
+                location = {"file": finding["file"], "line": finding["line"]}
+                if location not in locations:
+                    locations.append(location)
+        claims.append({"key": key, "title": first.get("title", ""), "claim": first["claim"],
+                       "members": members[key], "locations": locations, "route": route,
+                       "status": group["status"], "sources": group["sources"],
+                       "severity": group["severity"], "support": group["support"]})
+    return claims
 
 
 def verify_findings(items: list[dict]) -> dict:
