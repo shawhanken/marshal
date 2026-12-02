@@ -1,13 +1,72 @@
+from itertools import product
+
 import pytest
 
 from marshal_core.review import (
     REFUTE_LENSES,
     aggregate_review,
     assign_refute_lenses,
+    panel_findings,
     plan_claim_review,
+    plan_tiebreak,
     ratchet_lenses,
     verify_findings,
 )
+
+
+def test_tiebreak_preserves_plan_order_and_only_requests_split_votes():
+    keys = ["c", "a", "b", "d"]
+    ballots = {
+        "reachability": [{"key": k, "refuted": k in ("a", "b")} for k in reversed(keys)],
+        "stale-basis": [{"key": k, "refuted": k in ("a", "c")} for k in sorted(keys)],
+    }
+    assert plan_tiebreak(keys, ballots) == {"lens": "intended-design", "disputed_keys": ["c", "b"]}
+    assert plan_tiebreak([], {lens: [] for lens in ballots})["disputed_keys"] == []
+
+
+@pytest.mark.parametrize("invalid", [
+    [], [{"key": "extra", "refuted": False}], [{"key": "x"}],
+    [{"key": "x", "refuted": 1}], [{"key": "x", "refuted": "false"}],
+    [{"key": "x", "refuted": False, "lens": "reachability"}],
+    [{"key": "x", "refuted": True}, {"key": "x", "refuted": False}],
+])
+def test_tiebreak_requires_a_complete_independent_second_ballot(invalid):
+    with pytest.raises(ValueError):
+        plan_tiebreak(["x"], {"reachability": [{"key": "x", "refuted": False}], "stale-basis": invalid})
+
+
+def test_three_seat_review_matches_every_full_majority_for_two_claims():
+    claims = [{"key": "later", "severity": "high"}, {"key": "early", "severity": "mid"}]
+    keys = [claim["key"] for claim in claims]
+    first, second, third = (lens["name"] for lens in assign_refute_lenses(3))
+    for bits in product((False, True), repeat=6):
+        full = {key: bits[i*3:i*3+3] for i, key in enumerate(keys)}
+        ballots = {lens: [{"key": key, "refuted": full[key][i]} for key in reversed(keys)]
+                   for i, lens in enumerate((first, second))}
+        route = plan_tiebreak(keys, ballots)
+        ballots[third] = [{"key": key, "refuted": full[key][2]} for key in route["disputed_keys"]]
+        items = panel_findings({"claims": claims, "ballots": ballots})
+        result = verify_findings(items, panel_size=3)
+        expected = [key for key in keys if sum(full[key]) <= 1]
+        assert [row["key"] for row in result["survived"]] == expected
+        assert [row["key"] for row in result["killed"]] == [key for key in keys if key not in expected]
+        assert not result["unverified"]
+        assert result["verdict"] == ("escalate" if "later" in expected else "pass")
+        assert sum(len(item["votes"]) for item in items) == 4 + len(route["disputed_keys"])
+
+
+@pytest.mark.parametrize("third", [
+    [{"key": "settled", "refuted": False}], [{"key": "unknown", "refuted": False}],
+    [{"key": "split", "refuted": 1}], [{"key": "split", "refuted": True, "lens": "stale-basis"}],
+    [{"key": "split", "refuted": True}] * 2, None,
+])
+def test_three_seat_review_rejects_invalid_third_votes(third):
+    claims = [{"key": k, "severity": "mid"} for k in ("settled", "split")]
+    ballots = {"reachability": [{"key": c["key"], "refuted": True} for c in claims],
+               "stale-basis": [{"key": c["key"], "refuted": c["key"] == "settled"} for c in claims],
+               "intended-design": third}
+    with pytest.raises(ValueError):
+        panel_findings({"claims": claims, "ballots": ballots})
 
 
 @pytest.mark.parametrize("groups", [[], [["a"], []], [["b"]], [["a", "a"]], [["a"], ["a"]], ["a"]])

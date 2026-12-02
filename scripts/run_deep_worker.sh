@@ -37,4 +37,8 @@ echo "  DB:            $MARSHAL_DB"
 echo "  tools:         $MARSHAL_CLAUDE_ALLOWED_TOOLS"
 echo "  timeout:       ${MARSHAL_DEEP_TIMEOUT_S}s per deep job"
 echo "  cargo target:  $CARGO_TARGET_DIR (shared, so invariant builds are incremental)"
-exec venv/bin/python -m marshal_core.worker
+worker_python="${MARSHAL_PYTHON:-venv/bin/python}"
+if [[ -z "${MARSHAL_PYTHON:-}" && ! -x "$worker_python" ]]; then
+  worker_python=.venv/bin/python
+fi
+exec "$worker_python" -m marshal_core.worker

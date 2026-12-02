@@ -1,5 +1,7 @@
+import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
 
 import pytest
@@ -115,6 +117,14 @@ def test_invoke_claude_success_returns_stdout(tmp_path, monkeypatch):
     assert "did review" in out
 
 
+def test_inline_patch_reaches_cli_stdin_byte_for_byte(tmp_path, monkeypatch):
+    fake = _fake_bin(tmp_path, "claude_input.sh", 'test "$1" = "-p" && test "$2" = "instructions" && cat > patch')
+    monkeypatch.setenv("MARSHAL_CLAUDE_BIN", fake)
+    patch = "diff --git a/a b/a\n+changed 痕迹\r\n".encode()
+    _invoke_claude("instructions", cwd=str(tmp_path), timeout_s=10, patch=patch)
+    assert (tmp_path / "patch").read_bytes() == patch
+
+
 def test_invoke_claude_nonzero_exit_raises(tmp_path, monkeypatch):
     fake = _fake_bin(tmp_path, "claude_fail.sh", 'echo "boom" 1>&2; exit 3')
     monkeypatch.setenv("MARSHAL_CLAUDE_BIN", fake)
@@ -131,6 +141,8 @@ def test_invoke_claude_timeout_raises(tmp_path, monkeypatch):
 
 def _deep_env(tmp_path, monkeypatch, verdict_json):
     """A fake claude that writes a verdict file into its cwd (the worktree)."""
+    monkeypatch.setattr("marshal_core.github_backfill.fetch_pulls", lambda *_: [])
+    monkeypatch.delenv("MARSHAL_DEEP_INLINE_DIFF", raising=False)
     ws = tmp_path / "ws"
     ws.mkdir()
     sha = _make_repo(ws / "node")
@@ -159,6 +171,7 @@ def test_run_deep_writes_gate_run_and_finishes(db_session, tmp_path, monkeypatch
     assert gr.evidence["source"] == "dashboard-worker"
     assert gr.evidence["job_id"] == job["id"]
     assert gr.evidence["findings"] == ["f1", "f2"]
+    assert gr.evidence["review_metrics"]["model_tokens"] is None
 
 
 def test_run_deep_propagates_on_bad_verdict(db_session, tmp_path, monkeypatch):
@@ -242,7 +255,7 @@ def test_deep_prompt_is_scoped_and_budgeted(monkeypatch):
     from marshal_core.worker import _deep_prompt
     monkeypatch.setenv("MARSHAL_DEEP_BUDGET_MIN", "40")
     monkeypatch.setenv("MARSHAL_DEEP_MAX_FINDINGS", "8")
-    p = _deep_prompt({"change_ref": "abc123", "repo": "node"})
+    p = _deep_prompt({"kind": "commit", "head": "abc123", "repo": "node"})
     assert "abc123" in p and "node" in p
     assert "DIFF of this commit" in p and "NOT the whole repository" in p   # scoped
     assert "40 minutes" in p and "cap proven findings at 8" in p            # budgeted
@@ -250,27 +263,140 @@ def test_deep_prompt_is_scoped_and_budgeted(monkeypatch):
     assert "do NOT post" in p and "MARSHAL_VERDICT.json" in p               # local-only + contract
 
 
-def test_deep_prompt_pr_mode_reviews_full_pr(monkeypatch):
-    from marshal_core.worker import _deep_prompt
-    p = _deep_prompt({"change_ref": "abc123", "repo": "node"}, pr_number=1200)
-    assert "/marshal deep node 1200" in p        # native PR-mode invocation
-    assert "FULL PR diff" in p                    # full PR, not a single commit
-    assert "do NOT post" in p and "MARSHAL_VERDICT.json" in p
-    assert "NEVER run unbounded" in p             # budget still applies
+@pytest.mark.parametrize("inline", [False, True])
+def test_deep_job_keeps_original_pr_range_when_refs_advance(db_session, tmp_path, monkeypatch, inline):
+    base = _deep_env(tmp_path, monkeypatch, '{"verdict":"pass"}')
+    repo = tmp_path / "ws/node"
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+    def add_file(name):
+        (repo / name).write_text(name)
+        git("add", name)
+        git("commit", "-qm", name)
+        return git("rev-parse", "HEAD")
+
+    git("switch", "-qc", "feature")
+    add_file("first")
+    head = add_file("second")
+    git("switch", "-qc", "target", base)
+    base_tip = add_file("base-only")
+    monkeypatch.setenv("MARSHAL_GH_ORG", "sample")
+    monkeypatch.setenv("MARSHAL_DEEP_POST", "1")
+    if inline:
+        monkeypatch.setenv("MARSHAL_DEEP_INLINE_DIFF", "1")
+    expected_patch = subprocess.check_output(["git", "-C", repo, "diff", base, head, "--"])
+    model_totals = {
+        "a": {"inputTokens": 19, "cacheReadInputTokens": 9, "cacheCreationInputTokens": 3, "outputTokens": 8},
+        "b": {"inputTokens": 25, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 7, "outputTokens": 4},
+    }
+
+    def pulls(org, repo_name, sha):
+        assert (org, repo_name, sha) == ("sample", "node", head)
+        return [{"number": 1257, "head": {"sha": base}},
+                {"number": 1200, "head": {"sha": head}, "base": {"sha": base_tip}}]
+
+    monkeypatch.setattr("marshal_core.github_backfill.fetch_pulls", pulls)
+
+    def review(prompt, cwd, timeout_s, *, patch=None):
+        git("switch", "-q", "feature")
+        add_file("after-dispatch")
+        assert "sample/node PR #1200" in prompt and "gh pr diff" not in prompt
+        assert "FULL PR diff" in prompt and "MARSHAL_VERDICT.json" in prompt
+        assert f"git diff --no-color --no-ext-diff --no-textconv {base} {head} --" in prompt
+        assert patch == (expected_patch if inline else None)
+        assert ("Stdin supplies" in prompt) == inline
+        files = subprocess.check_output(["git", "diff", "--name-only", base, head], cwd=cwd, text=True)
+        assert files.splitlines() == ["first", "second"]
+        Path(cwd, VERDICT_FILE).write_text('{"verdict":"pass"}')
+        return json.dumps({"type": "result", "usage": {"input_tokens": 2},
+                           "modelUsage": {k: {**v, "costUSD": 1} for k, v in model_totals.items()}})
+
+    monkeypatch.setattr("marshal_core.worker._invoke_claude", review)
+    posts = []
+    monkeypatch.setattr("marshal_core.github_backfill.post_pr_comment", lambda *args: posts.append(args))
+    store = Store(db_session)
+    job = store.enqueue_job(change_ref=head, repo="node", kind="deep")
+    store.claim_next_job()
+    _run_deep(store, job)
+    result = store.get_job(job["id"])["result"]
+    evidence = store.get_gate_run(result["gate_run_id"]).evidence
+    assert evidence["review_metrics"]["model_tokens"] == model_totals
+    assert evidence["review_metrics"]["elapsed_ms"] > 0
+    assert evidence["diff_delivery"] == (
+        {"method": "stdin", "bytes": len(expected_patch), "sha256": hashlib.sha256(expected_patch).hexdigest()}
+        if inline else {"method": "lookup"}
+    )
+    assert evidence["review_scope"] == {
+        "kind": "pull_request", "org": "sample", "repo": "node", "pr": 1200,
+        "base": base, "base_tip": base_tip, "head": head,
+    }
+    assert len(posts) == 1 and posts[0][:3] == ("sample", "node", 1200)
+    assert f"{base}..{head}" in posts[0][3]
 
 
-def test_resolve_pr_number_prefers_head_match(monkeypatch):
-    import marshal_core.github_backfill as gb
-    from marshal_core.worker import _resolve_pr_number
-    monkeypatch.setattr(gb, "fetch_pulls", lambda org, repo, sha: [
-        {"number": 1257, "head": {"sha": "other"}},
-        {"number": 1200, "head": {"sha": "abc123"}},   # commit is the HEAD of 1200
-    ])
-    assert _resolve_pr_number("node", "abc123") == 1200
+def test_top_level_and_partial_usage_do_not_become_committee_totals():
+    from marshal_core.worker import _model_tokens
+
+    for data in ({"usage": {"input_tokens": 12}}, {"modelUsage": {"a": {"inputTokens": 12}}}):
+        assert _model_tokens(json.dumps({"type": "result", **data})) is None
 
 
-def test_resolve_pr_number_none_when_not_a_pr_head(monkeypatch):
-    import marshal_core.github_backfill as gb
-    from marshal_core.worker import _resolve_pr_number
-    monkeypatch.setattr(gb, "fetch_pulls", lambda org, repo, sha: [])
-    assert _resolve_pr_number("node", "abc123") is None
+def test_inline_diff_falls_back_without_sending_partial_content(tmp_path, monkeypatch):
+    from marshal_core import worker
+
+    repo = tmp_path / "repo"
+    base = _make_repo(repo)
+    scope = {"kind": "pull_request", "base": base, "head": base}
+    assert worker._initial_pr_diff(scope, repo) == (None, "empty")
+    assert worker._initial_pr_diff({"kind": "commit"}, repo) == (None, "commit_scope")
+    (repo / "f.txt").write_text("changed\n")
+    subprocess.run(["git", "-C", repo, "commit", "-qam", "change"], check=True)
+    scope["head"] = "HEAD"
+    raw = subprocess.check_output(["git", "-C", repo, "diff", base, "HEAD"])
+    monkeypatch.setattr(worker, "INLINE_DIFF_LIMIT", len(raw))
+    assert worker._initial_pr_diff(scope, repo) == (raw, "stdin")
+    monkeypatch.setattr(worker, "INLINE_DIFF_LIMIT", len(raw) - 1)
+    assert worker._initial_pr_diff(scope, repo) == (None, "over_limit")
+    monkeypatch.setattr(worker, "INLINE_DIFF_LIMIT", 16384)
+    (repo / "f.txt").write_bytes(b"changed\xff\n")
+    subprocess.run(["git", "-C", repo, "commit", "-qam", "invalid UTF-8"], check=True)
+    assert worker._initial_pr_diff(scope, repo) == (None, "non_text")
+    scope["head"] = "missing"
+    assert worker._initial_pr_diff(scope, repo) == (None, "git_error")
+
+
+@pytest.mark.parametrize("same_heads", [0, 2])
+def test_association_alone_cannot_select_a_pr(tmp_path, monkeypatch, same_heads):
+    from marshal_core.worker import _review_scope
+
+    repo = tmp_path / "repo"
+    head = _make_repo(repo)
+    pulls = [{"number": 1, "head": {"sha": "later-commit"}}]
+    pulls += [{"number": n + 2, "head": {"sha": head}} for n in range(same_heads)]
+    monkeypatch.setattr("marshal_core.github_backfill.fetch_pulls", lambda *_: pulls)
+    scope = _review_scope("node", str(repo))
+    assert scope["kind"] == "commit" and scope["head"] == head
+
+
+def test_pr_base_tip_can_be_fetched_by_sha(tmp_path, monkeypatch):
+    from marshal_core.worker import _review_scope
+
+    origin = tmp_path / "origin"
+    common = _make_repo(origin)
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", "--no-local", origin, clone], check=True)
+
+    def advance(repo):
+        subprocess.run(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=t@t",
+                        "commit", "-q", "--allow-empty", "-m", repo.name], check=True)
+        return subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+
+    head, base_tip = advance(clone), advance(origin)
+    pull = {"number": 29, "head": {"sha": head}, "base": {"sha": base_tip}}
+    monkeypatch.setattr("marshal_core.github_backfill.fetch_pulls", lambda *_: [pull])
+    assert _review_scope("node", str(clone))["base"] == common
+    pull["base"]["sha"] = "f" * 40
+    with pytest.raises(subprocess.CalledProcessError):
+        _review_scope("node", str(clone))

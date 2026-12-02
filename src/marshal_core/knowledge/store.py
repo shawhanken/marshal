@@ -4,7 +4,6 @@ import re
 from datetime import timedelta
 
 from sqlalchemy import select, func, or_, update
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .evidence import (
     REQUIRED_STEPS, REVIEW_RUN_STATUSES, evidence_has_unresolved,
@@ -717,6 +716,13 @@ class Store:
             if current is None:
                 raise ValueError(f"review run not found: {run_id}")
             raise ValueError(f"review run {run_id} is already closed")
+        if status == "complete":
+            pending = self.s.scalar(select(ReviewFinding.key).where(
+                ReviewFinding.run_id == run_id, ReviewFinding.quorum_verdict == "unverified"
+            ).limit(1))
+            if pending is not None:
+                self.s.rollback()
+                raise ValueError(f"cannot mark review run complete with unverified finding: {pending}")
         self.s.commit()
         return self.s.get(ReviewRun, run_id)
 
@@ -744,46 +750,19 @@ class Store:
             "findings": findings,
         }
 
-    def _require_open_review_run(self, run_id: int) -> ReviewRun:
-        run = self.s.get(ReviewRun, run_id)
-        if run is None:
-            raise ValueError(f"review run not found: {run_id!r}")
-        if (run.status or "open") != "open":
+    def _lock_open_review_run(self, run_id: int) -> None:
+        # Serialize finding writes with close, including on SQLite where FOR UPDATE is ignored.
+        locked = self.s.execute(update(ReviewRun).where(
+            ReviewRun.id == run_id, or_(ReviewRun.status == "open", ReviewRun.status.is_(None))
+        ).values(status="open"))
+        if not locked.rowcount:
+            self.s.rollback()
+            if self.s.get(ReviewRun, run_id) is None:
+                raise ValueError(f"review run not found: {run_id!r}")
             raise ValueError(f"review run {run_id} is already closed")
-        return run
 
     def record_finding(self, **kw) -> ReviewFinding:
-        run_id = kw.get("run_id")
-        key = kw.get("key")
-        if not isinstance(run_id, int):
-            raise ValueError(f"review run not found: {run_id!r}")
-        self._require_open_review_run(run_id)
-        if not isinstance(key, str) or not key:
-            raise ValueError("review finding key must be non-empty")
-        existing = self.s.scalar(select(ReviewFinding).where(
-            ReviewFinding.run_id == run_id, ReviewFinding.key == key))
-        if existing is not None:
-            for name, value in kw.items():
-                if name != "run_id" and hasattr(existing, name):
-                    setattr(existing, name, value)
-            self.s.commit()
-            return existing
-        f = ReviewFinding(**kw)
-        self.s.add(f)
-        try:
-            self.s.commit()
-        except IntegrityError:
-            self.s.rollback()
-            existing = self.s.scalar(select(ReviewFinding).where(
-                ReviewFinding.run_id == run_id, ReviewFinding.key == key))
-            if existing is None:
-                raise
-            for name, value in kw.items():
-                if name != "run_id" and hasattr(existing, name):
-                    setattr(existing, name, value)
-            self.s.commit()
-            return existing
-        return f
+        return self.record_findings([kw])[0]
 
     def record_findings(self, findings: list[dict]) -> list[ReviewFinding]:
         """Atomically upsert one review run's finding batch."""
@@ -795,12 +774,12 @@ class Store:
         run_id = next(iter(run_ids))
         if not isinstance(run_id, int):
             raise ValueError(f"review run not found: {run_id!r}")
-        self._require_open_review_run(run_id)
         keys = [item.get("key") for item in findings]
         if any(not isinstance(key, str) or not key for key in keys):
             raise ValueError("review finding keys must be non-empty")
         if len(keys) != len(set(keys)):
             raise ValueError("duplicate review finding key in batch")
+        self._lock_open_review_run(run_id)
         saved = []
         for item in findings:
             existing = self.s.scalar(select(ReviewFinding).where(
@@ -828,8 +807,10 @@ class Store:
         f = self.s.get(ReviewFinding, finding_id)
         if f is None:
             raise ValueError(f"finding not found: {finding_id}")
-        self._require_open_review_run(f.run_id)
+        self._lock_open_review_run(f.run_id)
+        self.s.refresh(f)
         if f.human_verdict:
+            self.s.rollback()
             raise ValueError(f"finding {finding_id} already has a human verdict")
         f.human_verdict = verdict
         f.human_note = note

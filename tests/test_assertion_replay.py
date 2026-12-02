@@ -88,6 +88,72 @@ def test_explicit_unchanged_parameterized_test_and_non_call_errors(project):
     assert all(r["head"]["phases"]["teardown"] == "failed" for r in result["cases"] if "teardown" in r["node"])
 
 
+def test_pinned_consumer_calls_both_provider_revisions(project, tmp_path, capsys):
+    module, provider_tests, commit, _ = project
+    module.write_text("def render(value):\n    return value.upper()\n")
+    (provider_tests / "test_client.py").write_text("raise AssertionError('wrong test tree')\n")
+    base = commit()
+    module.write_text("def render(value):\n    return value.lower()\n")
+    head = commit()
+    module.write_text("raise AssertionError('dirty provider')\n")
+
+    consumer = tmp_path / "consumer"
+    package = consumer / "lib/client"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("from writer import render\ndef format_name(value):\n    return render(value)\n")
+    tests = consumer / "src/writer/tests"  # Same relative path as the provider fixtures.
+    tests.mkdir(parents=True)
+    examples = consumer / "examples"
+    examples.mkdir()
+    fixture = examples / "name.txt"
+    fixture.write_text("Ab")
+    test_file = tests / "test_client.py"
+    test_file.write_text("from pathlib import Path\nfrom client import format_name\nfrom writer import render\n"
+                         "def test_name():\n    assert format_name(Path('examples/name.txt').read_text()) == 'AB'\n"
+                         "def test_provider_only():\n    assert render('Ab') == 'AB'\n")
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", consumer, *args], text=True).strip()
+
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=Replay", "-c", "user.email=test@example.org", "commit", "-qm", "consumer")
+    rev = git("rev-parse", "HEAD")
+    case_blob = git("rev-parse", f"{rev}:src/writer/tests/test_client.py")
+    test_file.write_text("raise AssertionError('dirty consumer')\n")
+    fixture.write_text("dirty")
+    args = ["assertion-replay", "--repo-root", str(module.parents[2]), "--base", base, "--head", head,
+            "--package", "src/writer", "--consumer-root", str(consumer), "--consumer-rev", rev,
+            "--consumer-package", "lib/client", "--consumer-support", "examples", "--tests", "src/writer/tests",
+            "--test", "src/writer/tests/test_client.py::test_name"]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["consumer"]["revision"] == rev and report["revisions"] == {"base": base, "head": head}
+    assert report["selected_definitions"] == {"consumer": 1}
+    example, = report["examples"]
+    assert example["blob"] == case_blob and example["reproduced"]
+    assert example["comparison"] == "prior_contract_changed"
+    assert example["head"]["hits"] == [["src/writer/__init__.py", 2]]
+    assert example["base"]["consumer_calls"] == [
+        {"consumer_file": "lib/client/__init__.py", "call_line": 3, "provider_file": "src/writer/__init__.py",
+         "provider_function": "render", "changed_file": "src/writer/__init__.py", "changed_line": 2},
+    ]
+    assert [s["code"] for s in report["sessions"]] == ["base", "head"] * 2
+    assert main([*args[:-1], "src/writer/tests/test_client.py::test_provider_only"]) == 0
+    direct = json.loads(capsys.readouterr().out)
+    assert direct["comparisons"] == {"unattributed_difference": 1}
+
+    # A test that exercises only the provider cannot pass as downstream evidence.
+    test_file.write_text("import writer\n\ndef test_name():\n    assert writer.render('Ab') == 'AB'\n")
+    git("add", ".")
+    git("-c", "user.name=Replay", "-c", "user.email=test@example.org", "commit", "-qm", "without client")
+    args[args.index(rev)] = git("rev-parse", "HEAD")
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["comparisons"] == {"inconclusive": 1}
+    assert all("client" in s["errors"][0] for s in report["sessions"])
+
+
 def test_collection_failure_is_inconclusive_and_removed_test_remains_selectable(project):
     module, tests, commit, replay = project
     module.write_text("def old_api():\n    return True\n")

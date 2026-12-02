@@ -130,6 +130,9 @@ def backfill(session, fetch=None, limit: int = 200) -> int:
         .order_by(GateRun.id.desc()).limit(limit)).all()
     n = 0
     for gr in rows:
+        scope = (gr.evidence or {}).get("review_scope")
+        if isinstance(scope, dict) and scope.get("kind") == "commit":
+            continue
         s = Store.inbox_summary(gr.evidence)
         if s["repo"] and s["pr"] is not None:
             continue  # already identifiable

@@ -67,6 +67,8 @@ def test_backfill_skips_rows_that_already_have_identity(db_session):
     s.record_gate_run(change_ref="x", job_id="x", verdict="escalate",
                       evidence={"gates": {"repo": "node", "pr": 5,
                                           "comment_url": "https://github.com/o/node/pull/5"}})
+    s.record_gate_run(change_ref="y", job_id="y", verdict="escalate",
+                      evidence={"repo": "node", "review_scope": {"kind": "commit", "head": "y"}})
     calls = []
 
     def fake_fetch(org, repo, sha):

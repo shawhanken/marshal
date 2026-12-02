@@ -184,3 +184,18 @@ def test_build_inbox_verdict_enriched_by_sha_when_evidence_lacks_repo_pr(db_sess
     _wire(monkeypatch, prs, {}, {5: _marker("bbb2222")})
     p = pr_inbox.build_inbox(db_session, repos=[("cowboyinc", "node")])[0]
     assert p["last_review"] == {"verdict": "block", "reviewed_head": "bbb2222", "stale": True}
+
+
+def test_dashboard_verdict_only_matches_its_reviewed_pr_and_head(db_session, monkeypatch):
+    store = Store(db_session)
+    head = "b" * 40
+    store.record_gate_run(change_ref=head, job_id="pr", verdict="block", evidence={"review_scope": {
+        "kind": "pull_request", "org": "cowboyinc", "repo": "node", "pr": 5, "head": head}})
+    store.record_gate_run(change_ref=head, job_id="commit", verdict="pass", evidence={"review_scope": {
+        "kind": "commit", "repo": "node", "head": head}})
+    prs = [{"number": n, "title": "t", "head": {"sha": head}} for n in (5, 6)]
+    for org, marker, expected in [("cowboyinc", head[:10], "block"), ("cowboyinc", "aaaaaaa", None),
+                                  ("other", head[:10], None)]:
+        _wire(monkeypatch, prs, {}, {5: _marker(marker), 6: _marker(marker)})
+        rows = pr_inbox.build_inbox(db_session, repos=[(org, "node")])
+        assert {r["number"]: r["last_review"]["verdict"] for r in rows} == {5: expected, 6: None}

@@ -110,3 +110,44 @@ def test_cli_review_verify_without_run_id_stays_pure(tmp_path):
     r = _cli(["review-verify", "--votes-json", json.dumps(votes)], db)
     assert r.returncode == 0, r.stderr
     assert not db.exists()                     # 不带 --run-id 不落库, 行为不变
+
+
+def test_panel_trace_keeps_split_pending_until_its_actual_vote_arrives(tmp_path):
+    db = tmp_path / "panel.db"
+    opened = _cli(["review-run-open", "--change-ref", "abc"], db)
+    run = str(json.loads(opened.stdout)["run_id"])
+    claims = [{"key": key, "severity": "mid"} for key in ("agreed", "decided", "pending")]
+    ballots = {
+        "reachability": [{"key": c["key"], "refuted": True} for c in claims],
+        "stale-basis": [{"key": c["key"], "refuted": c["key"] == "agreed"} for c in claims],
+        "intended-design": [{"key": "decided", "refuted": False, "reason": "contract confirms"}],
+    }
+
+    def verify():
+        return _cli(["review-verify", "--panel-json", json.dumps({"claims": claims, "ballots": ballots}),
+                     "--findings-json", '[{"key":"pending","title":"worker restart"}]', "--run-id", run], db)
+
+    def recorded():
+        show = _cli(["review-run-show", "--run-id", run], db)
+        return {row["key"]: row for row in json.loads(show.stdout)["findings"]}
+
+    result = json.loads(verify().stdout)
+    assert result["verdict"] == "escalate"
+    assert [r["key"] for r in result["survived"]] == ["decided"]
+    assert [r["key"] for r in result["killed"]] == ["agreed"]
+    assert result["unverified"] == [{"key": "pending", "severity": "mid", "refutes": 1,
+                                      "upholds": 1, "total": 2}]
+    rows = recorded()
+    assert (rows["pending"]["quorum_verdict"], rows["pending"]["title"]) == ("unverified", "worker restart")
+    assert [v["lens"] for v in rows["agreed"]["votes"]] == ["reachability", "stale-basis"]
+    assert rows["decided"]["votes"][-1]["reason"] == "contract confirms"
+    ballots["intended-design"].append({"key": "pending", "refuted": "false"})
+    assert verify().returncode != 0
+    assert recorded() == rows
+    ballots["intended-design"][-1]["refuted"] = False
+    result = json.loads(verify().stdout)
+    assert result["verdict"] == "pass" and not result["unverified"]
+    updated = recorded()
+    assert updated["pending"]["id"] == rows["pending"]["id"]
+    assert updated["pending"]["quorum_verdict"] == "survived"
+    assert len(updated["pending"]["votes"]) == 3

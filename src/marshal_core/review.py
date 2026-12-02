@@ -300,13 +300,81 @@ def plan_claim_review(findings: list[dict], groups: list[list[str]], *,
     return claims
 
 
-def verify_findings(items: list[dict]) -> dict:
+_PANEL_LENSES = tuple(lens["name"] for lens in REFUTE_LENSES[:3])
+
+
+def _index_ballot(lens, votes, expected, *, complete=True):
+    if not isinstance(votes, list):
+        raise ValueError(f"expected a list of votes from {lens}")
+    indexed = {}
+    for vote in votes:
+        if not isinstance(vote, dict) or not isinstance(vote.get("refuted"), bool):
+            raise ValueError(f"invalid boolean vote from {lens}")
+        key = vote.get("key")
+        if not isinstance(key, str) or key not in expected or key in indexed:
+            raise ValueError(f"unexpected or repeated claim key from {lens}: {key!r}")
+        if vote.get("lens", lens) != lens:
+            raise ValueError(f"vote for {key} attributed to a different lens")
+        indexed[key] = dict(vote, lens=lens)
+    if complete and indexed.keys() != expected:
+        raise ValueError(f"incomplete ballot from {lens}")
+    return indexed
+
+
+def _first_two_ballots(keys, ballots):
+    if not isinstance(keys, list) or any(not isinstance(k, str) or not k.strip() for k in keys):
+        raise ValueError("expected a list of non-empty claim keys")
+    expected = set(keys)
+    if len(keys) != len(expected):
+        raise ValueError("duplicate claim key in the review plan")
+    first, second, _ = _PANEL_LENSES
+    if not isinstance(ballots, dict) or set(ballots) != {first, second}:
+        raise ValueError(f"expected separate ballots from {first} and {second}")
+
+    left = _index_ballot(first, ballots[first], expected)
+    right = _index_ballot(second, ballots[second], expected)
+    disputed = [k for k in keys if left[k]["refuted"] != right[k]["refuted"]]
+    return left, right, disputed
+
+
+def plan_tiebreak(keys: list[str], ballots: dict) -> dict:
+    """Select claims that still need a third vote after two complete ballots."""
+    _, _, disputed = _first_two_ballots(keys, ballots)
+    return {"lens": _PANEL_LENSES[2], "disputed_keys": disputed}
+
+
+def panel_findings(panel: dict) -> list[dict]:
+    """Join actual, attributed votes to the frozen three-seat review plan."""
+    if not isinstance(panel, dict) or not isinstance(panel.get("claims"), list):
+        raise ValueError("expected a panel with a list of claims")
+    claims = panel["claims"]
+    for claim in claims:
+        if not isinstance(claim, dict) or claim.get("severity") not in ("low", "mid", "high"):
+            raise ValueError("each panel claim requires low, mid or high severity")
+    if not isinstance(panel.get("ballots"), dict):
+        raise ValueError("expected an object of named ballots")
+    ballots = panel["ballots"].copy()
+    third = _PANEL_LENSES[2]
+    tiebreak = ballots.pop(third, [])
+    left, right, disputed = _first_two_ballots([c.get("key") for c in claims], ballots)
+    extra = _index_ballot(third, tiebreak, set(disputed), complete=False)
+    items = []
+    for claim in claims:
+        key = claim["key"]
+        votes = [left[key], right[key]]
+        if key in extra:
+            votes.append(extra[key])
+        items.append({"key": key, "severity": claim["severity"], "votes": votes})
+    return items
+
+
+def verify_findings(items: list[dict], *, panel_size: int | None = None) -> dict:
     """③ 对抗式验证二段: 对每条发现的 N 个 skeptic 投票裁决 (default-to-refute)。
 
     每条 item: {key, severity, votes:[{refuted: bool, reason?}]}. skeptic 默认 refute,
     只有确凿证明发现为真才 uphold。**仅当严格多数 uphold 才存活**(平票/多数 refute →
     杀,把似是而非的误报砍掉);无投票 → unverified(degraded,保留待人看)。
-    verdict: 有存活的高危 → escalate;否则 pass。
+    固定席数的复核按计划席数计算多数，缺票仍能改变结果时保留待核并升级。
     """
     survived, killed, unverified = [], [], []
     for it in items:
@@ -316,12 +384,17 @@ def verify_findings(items: list[dict]) -> dict:
         upholds = total - refutes
         row = {"key": it.get("key"), "severity": it.get("severity", "low"),
                "upholds": upholds, "refutes": refutes, "total": total}
-        if total == 0:
-            unverified.append(row)
-        elif upholds * 2 > total:          # 严格多数 uphold 才存活
+        seats = total if panel_size is None else panel_size
+        if seats < total or seats < 0:
+            raise ValueError("more votes than planned panel seats")
+        majority = seats // 2 + 1
+        if upholds >= majority:
             survived.append(row)
-        else:                              # 平票或多数 refute → 杀
+        elif total and seats - refutes < majority:
             killed.append(row)
-    verdict = "escalate" if any(r["severity"] == "high" for r in survived) else "pass"
+        else:
+            unverified.append(row)
+    escalate = any(r["severity"] == "high" for r in survived) or (panel_size is not None and bool(unverified))
+    verdict = "escalate" if escalate else "pass"
     return {"survived": survived, "killed": killed, "unverified": unverified,
             "verdict": verdict}

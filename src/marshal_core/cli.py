@@ -20,7 +20,8 @@ from marshal_core.config import db_url as _db_url, marshal_home as _marshal_home
 from marshal_core.onboard.estimate import estimate_cost
 from marshal_core.onboard.detect import detect_repo
 from marshal_core.review import (
-    aggregate_review, assign_refute_lenses, plan_claim_review, ratchet_lenses, verify_findings,
+    aggregate_review, assign_refute_lenses, panel_findings, plan_claim_review, plan_tiebreak, ratchet_lenses,
+    verify_findings,
 )
 from marshal_pack_cowboy.pack import CowboyPack
 
@@ -312,18 +313,23 @@ def cmd_review_claims(a) -> int:
                                    quorum=a.quorum, proximity=a.proximity))
 
 
+def cmd_review_tiebreak(a) -> int:
+    return _emit(plan_tiebreak(json.loads(a.keys_json), json.loads(a.ballots_json)))
+
+
 def cmd_review_verify(a) -> int:
     from marshal_core.knowledge.store import Store
 
     # ③ 对抗式验证二段: 按 skeptic 投票裁决每条发现 (default-to-refute)。
     # --run-id: ⑧ 顺手把每条发现的裁决链落 review trace (不带则行为不变, 纯函数)。
-    items = json.loads(a.votes_json)
+    panel_mode = a.panel_json is not None
+    items = panel_findings(json.loads(a.panel_json)) if panel_mode else json.loads(a.votes_json)
     keys = [item.get("key") for item in items]
     if any(not isinstance(key, str) or not key for key in keys):
         raise ValueError("every review finding must have a non-empty key")
     if len(keys) != len(set(keys)):
         raise ValueError("duplicate review finding key in review-verify input")
-    out = verify_findings(items)
+    out = verify_findings(items, panel_size=3 if panel_mode else None)
     if a.run_id is not None:
         details = ({d["key"]: d for d in json.loads(a.findings_json)}
                    if a.findings_json else {})
@@ -1041,10 +1047,15 @@ def build_parser() -> argparse.ArgumentParser:
     ar.add_argument("--head", default="HEAD")
     ar.add_argument("--package", required=True, help="repo-relative Python package or module")
     ar.add_argument("--tests", required=True, help="directory containing trusted pytest code and fixtures")
+    ar.add_argument("--consumer-root", help="Git checkout of a downstream Python project with existing tests")
+    ar.add_argument("--consumer-rev", help="consumer revision used for both sides of the provider change")
+    ar.add_argument("--consumer-package", help="consumer package path relative to its own repository")
+    ar.add_argument("--consumer-support", action="append", help="additional pinned consumer fixture or example path to include")
     ar.add_argument("--test-file", action="append", help="restrict discovery to changed definitions in this file")
     ar.add_argument("--test", action="append", help="replay a specific file::Class::test or file::test, even if unchanged")
     ar.add_argument("--fixture-submodule", action="append", help="include locally available pinned test fixture submodule")
     ar.add_argument("--test-graph", help="select passing base pytest items by their observed calls to changed functions")
+    ar.add_argument("--generate", choices=("toml",), help="derive bounded TOML edit checks from graph-selected base tests")
     ar.add_argument("--limit", type=int, default=4, help="maximum selected definitions per test revision")
     ar.add_argument("--timeout", type=int, default=30, help="maximum seconds per pytest process")
     ar.add_argument("--details", action="store_true", help="include the observations for every selected parameter case")
@@ -1120,8 +1131,15 @@ def build_parser() -> argparse.ArgumentParser:
                     help="original quorum proximity used to preserve existing verification coverage")
     rc.set_defaults(func=cmd_review_claims)
 
+    rt = sub.add_parser("review-tiebreak", help="select disputed claims for a third review")
+    rt.add_argument("--keys-json", required=True, help="ordered keys of all claims sent to both reviewers")
+    rt.add_argument("--ballots-json", required=True, help="per-lens lists of {key, refuted} votes")
+    rt.set_defaults(func=cmd_review_tiebreak)
+
     rv = sub.add_parser("review-verify")
-    rv.add_argument("--votes-json", dest="votes_json", required=True)
+    vote_input = rv.add_mutually_exclusive_group(required=True)
+    vote_input.add_argument("--votes-json", help="per-finding vote lists for a fully dispatched review")
+    vote_input.add_argument("--panel-json", help="three-seat review with ordered claims and named ballots")
     rv.add_argument("--run-id", dest="run_id", type=int, default=None)
     rv.add_argument("--findings-json", dest="findings_json", default="")
     rv.set_defaults(func=cmd_review_verify)

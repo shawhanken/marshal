@@ -107,6 +107,17 @@ def test_review_claims_merges_distant_duplicates_and_keeps_split_claims_on_ballo
     assert claims["d"]["route"] == "advisory"
 
 
+def test_review_tiebreak_requires_both_complete_ballots():
+    first = [{"key": "one", "refuted": True}]
+    def run(ballots):
+        return _run(["review-tiebreak", "--keys-json", '["one"]',
+                     "--ballots-json", json.dumps(ballots)])
+    assert run({"reachability": first}).returncode != 0
+    result = run({"reachability": first, "stale-basis": first})
+    assert result.returncode == 0
+    assert json.loads(result.stdout) == {"lens": "intended-design", "disputed_keys": []}
+
+
 def test_refute_lenses_cmd_returns_distinct_lenses():
     # PYTHONPATH 指向本 checkout 的 src, 使子进程优先 worktree 而非 editable-install
     # 的主仓 (本地才需要; CI 从分支装包时该路径指向同一代码, 无害)。

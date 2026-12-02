@@ -24,6 +24,10 @@ tier 定**基集**(有序前缀):
 3. 把 glob 落到工作区:`<workspace>/<repo>/<path_glob>`(Cowboy 规格源在 `cowboy` 仓库,本地 `/home/ubuntu/workspace/cowboy`;远端 github.com/cowboyinc/cowboy `docs/{cips,whitepaper}`)。`ls`/glob 命中后**读该文件**,喂给 spec 视角的 agent。
 4. 读不到(本地无 cowboy clone / glob 未命中)→ spec 视角**标 degraded**,别假装比对过。
 
+## 跨仓调用的既有测试
+
+审 Python 公共接口时，若已有可信下游 checkout 和覆盖该接口的 pytest 用例，可按 README 的 `assertion-replay --consumer-root … --consumer-rev … --consumer-package … --test …` 在两个上游版本执行同一断言。按部署版本固定下游提交，有成功与拒绝输入两种契约时各取一例。给 cross-repo 视角附上稳定失败的断言、下游调用位置和经过的上游变更行。核对支持版本及迁移约定后再定性，缺依赖或两端原本都失败的情况单列。
+
 ## 执行(多视角 fan-out → quorum 收敛)
 1. 按 `review_dimensions` 使用 Codex subagent 能力**并行派出每视角一个 subagent**(各自默认怀疑、独立、视角互异)。若当前会话没有 subagent 能力,顺序执行同一组 lens；不允许静默省略。每个 agent 返回结构化发现:`{file, line, dimension, severity(low|mid|high), source:<lens名>, title}`。
 2. 把所有发现汇成 JSON,过 quorum 聚合器:
@@ -31,15 +35,15 @@ tier 定**基集**(有序前缀):
    "$PY" -m marshal_core.cli review-quorum --findings-json '<findings>' [--quorum 2] [--proximity 10]
    ```
    → `{groups, escalate, confirmed, advisory, dropped, review_verdict}`。按 file+行邻近聚类,dimension 不进键。任一高危→escalate;不同视角数达 quorum→confirmed;单源中危→advisory;单源低危→丢弃。**advisory 必须列入报告,但不进入 skeptic gauntlet。**
-3. **对抗式验证二段(抬高误报地板)**:对 quorum 后存活的每条发现(`confirmed` + `escalate`),先取互异 refute 视角:
-   ```
-   "$PY" -m marshal_core.cli refute-lenses --count <N>
-   ```
-   每个 skeptic 绑定一条 lens prompt,默认 refute,各返回 `{key, refuted:bool, reason, lens}`。汇成投票过:
-   ```
-   "$PY" -m marshal_core.cli review-verify --votes-json '[{"key":...,"severity":...,"votes":[{"refuted":true,"lens":"reachability"},...]}]'
-   ```
-   → `{survived, killed, unverified, verdict}`。规则:**仅严格多数 uphold 才存活**;平票/多数 refute → 杀(似是而非的误报被砍);无投票 → unverified(degraded,保留待人看)。
+3. **复核已提出的发现。** 从 quorum 输出的 `confirmed` 和 `escalate` 固定本轮 `claims` 清单，每项保留原 `key` 和 `severity`。每位复核员使用 `refute-lenses --count <N>` 分配的视角和同一个被审版本，独立返回 `{key, refuted:bool, reason, lens}`。
+   - 常规三人委员会先并行派 `reachability` 和 `stale-basis`，各自复核整份清单。用下列命令检查两份完整选票。`disputed_keys` 非空时，将这些主张及其原始证据一次交给 `intended-design` 独立复核。前两人的选票和意见对第三人保密。
+     ```sh
+     "$PY" -m marshal_core.cli review-tiebreak --keys-json '<claims 中依次列出的 key>' --ballots-json '<前两份实名选票>'
+     "$PY" -m marshal_core.cli review-verify --panel-json '{"claims":<原清单>,"ballots":<按 lens 组织的实收选票>}'
+     ```
+   - 两票同向即取得三席多数。第三票超时或只返回部分分歧项时，将实收选票交给 `--panel-json`。已达多数的项照常裁决，仍为一比一的项列入 `unverified`，报告逐条列出，prove 标 degraded，门禁至少 escalate。若前两份票缺项或选票校验失败，先重取缺失或错误的选票；仍失败则保留送审清单待核，报告 degraded。
+   - 用户指定其他人数或要求全员同时复核时，按计划并行收齐各席选票，使用 `review-verify --votes-json`。计划内有人缺席时按 degraded 处理。
+   - 三人按分歧补票时，审前的 expected lenses 登记无条件派发的首轮发现视角。prove 阶段保存固定的送审清单、`disputed_keys` 与实际补票结果。审前已列为必到的复核员都要按原计划派发。
 
    （⑧ review trace，默认启用）审前用 `review-run-open --change-ref <sha> ... --expected-lenses-json '[...]' --expected-commands-json '[...]' --expected-external-scans-json '[...]'` 保存 `run_id` 和不可变的审计计划；上面 `review-verify` 追加 `--run-id <id> --findings-json '[{key,title,claim,location,lens},…]'` 落库。用户终审必须在 close 之前用 `finding-verdict` 补录；关闭后的 run（包括 finding verdict）不可再写入。
    审计完成后用 `review-run-close --run-id <id> --status complete|degraded --evidence-json <manifest>` 关闭 trace，并用 `review-run-show --run-id <id>` 回读。manifest 至少记录 head/base/tree、platform/worktree/toolchain/context_ref、closure/scout/prove/invariant 状态、计划内 expected/returned/missing lenses、计划内命令和外部扫描状态。

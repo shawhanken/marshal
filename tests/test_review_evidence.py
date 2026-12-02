@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.orm import Session
 
 from marshal_core.knowledge.models import Base, ensure_schema
 from marshal_core.knowledge.store import Store
@@ -60,6 +61,30 @@ def test_complete_review_run_requires_resolved_evidence(db_session):
     sparse = _open(store, "sparse")
     with pytest.raises(ValueError):
         store.close_review_run(sparse.id, "complete", {"head_sha": "head"})
+
+
+def test_complete_manifest_cannot_hide_a_pending_finding(db_session):
+    store = Store(db_session)
+    run = _open(store)
+    store.record_finding(run_id=run.id, key="split", quorum_verdict="unverified")
+    with pytest.raises(ValueError, match="unverified finding: split"):
+        store.close_review_run(run.id, "complete", _manifest())
+    assert store.review_run_snapshot(run.id)["status"] == "open"
+    other = _open(store)
+    assert store.close_review_run(other.id, "complete", _manifest()).status == "complete"
+    store.record_finding(run_id=run.id, key="split", quorum_verdict="survived")
+    assert store.close_review_run(run.id, "complete", _manifest()).status == "complete"
+
+
+def test_late_ballot_from_an_open_session_cannot_change_a_closed_run(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'late.db'}")
+    Base.metadata.create_all(engine)
+    with Session(engine, expire_on_commit=False) as writer, Session(engine) as closer:
+        run = _open(Store(writer))
+        Store(closer).close_review_run(run.id, "complete", _manifest())
+        with pytest.raises(ValueError, match="already closed"):
+            Store(writer).record_findings([{"run_id": run.id, "key": "late", "quorum_verdict": "unverified"}])
+        assert not Store(closer).list_findings(run.id)
 
 
 def test_unavailable_scan_is_not_zero_findings(db_session):

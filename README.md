@@ -90,9 +90,11 @@ python -m marshal_core.cli <command> [options]
 | `invariants --repo node --paths ...` | List the invariants that apply to this change, with their runnable commands |
 | `review-quorum --findings-json ... [--include-members]` | Aggregate findings across review perspectives. To trace each original finding through aggregation and verification, request `member_keys`. Its entries correspond to the findings in input order. |
 | `review-claims --findings-json ... --groups-json ...` | Experimental replay of one vote per failure mechanism. Supply atomic findings with unique string `id` and `claim`, plus a partition such as `[["f2","f1"],["f3"]]`. Put equivalent triggers, failed operations and consequences in the same group. The first ID supplies the wording and ballot key. Reviewers vote once on each `verify` claim with `review-verify`; keep `advisory` claims visible separately. Any member previously routed to verification keeps the representative on the ballot. |
-| `review-verify --votes-json ...` | Adjudicate each finding with a skeptic vote; with `--run-id` (+ optional `--findings-json`), also record each finding's adjudication chain into the review trace |
+| `review-tiebreak --keys-json ... --ballots-json ...` | Regular three-seat verification. Send every claim to `reachability` and `stale-basis` independently. Pass the ordered keys and both named ballots. Send only the returned `disputed_keys` to `intended-design`. |
+| `review-verify --panel-json ...` | Supply `{"claims":[{"key":"f1","severity":"mid"}],"ballots":{"reachability":[{"key":"f1","refuted":true}],"stale-basis":[{"key":"f1","refuted":false}]}}`. Add the `intended-design` ballot for disputed keys when available. A split without its third vote remains `unverified` and escalates the verdict. Use `--run-id` and optional `--findings-json` to record actual votes and reasons. |
+| `review-verify --votes-json ...` | Adjudicate per-finding vote lists for a fully dispatched panel, with the same optional trace arguments. |
 | `review-run-open --change-ref ... --host ... --model ...` | Open a review-trace run: record who (host/model/skill git rev) reviewed what; returns the `run_id` to pass to `review-verify` |
-| `review-run-close --run-id ... --status complete\|degraded --evidence-json ...` | Close a trace with a reproducible evidence manifest; `complete` is rejected while a lens, command, or external scan is unresolved |
+| `review-run-close --run-id ... --status complete\|degraded --evidence-json ...` | Close a trace with a reproducible evidence manifest. A complete run requires resolved steps, lenses, commands and external scans, along with a decision on every finding sent to verification. |
 | `review-run-show --run-id ...` | Read back the run provenance, evidence manifest, and finding-level adjudication chain |
 | `finding-verdict --finding-id ... --verdict accepted\|rejected\|modified` | Record the human's final verdict on a traced finding — the ground-truth label |
 | `spec-source --ref CIP-3` | Resolve a spec reference to its location in the domain source |
@@ -452,6 +454,36 @@ A test suite that reads a fixture submodule can pass
 `--fixture-submodule tests/fixtures`. Initialize that submodule locally first.
 Replay reads its regular files at the gitlink commit pinned by the test revision.
 
+#### Checking a change against a downstream caller
+
+Given a trusted downstream checkout, replay its existing pytest examples
+against both revisions of the provider. Pin the revision deployed by the
+caller. Include a successful call and a rejected input when both are part of
+the public contract. For example, these Starlette headers tests construct an
+HTTPX client:
+
+```sh
+python -m marshal_core.cli assertion-replay --repo-root /path/to/httpx \
+  --package httpx --base "$BASE_SHA" --head "$HEAD_SHA" \
+  --consumer-root /path/to/starlette --consumer-rev 0.36.3 --consumer-package starlette \
+  --tests tests --test tests/test_testclient.py::test_testclient_headers_behavior
+```
+
+The two checkouts are staged separately. Each pytest process verifies the
+imported locations of both packages. For a downstream `prior_contract_changed`
+example, look for `reproduced: true` and inspect `consumer_calls`. These
+records connect a downstream call site to a provider entry and a changed line
+reached on the same stack during the test. The base can supply this path when
+the head rejects a call before entering its body. Import-time, worker-thread
+and subprocess activity can fall outside this evidence. A repeatable failure
+establishes the effect on that caller version. Check its supported versions
+and any announced migration before classifying the change.
+
+Use repeated `--test` arguments for explicit test functions and
+`--consumer-support` for committed downstream fixtures or example directories
+outside the package and test tree. Install both projects' test dependencies in
+the replay interpreter.
+
 #### Finding old assertions through baseline CI
 
 Enable the recorder on a passing, single-process pytest job in the baseline
@@ -482,6 +514,31 @@ individual pytest items. The output identifies the selected nodes, matched
 functions and candidate count. The later line traces show which changed lines
 actually ran. New functions with no previous callers in the graph and behavior
 that the old assertions never checked can still escape detection.
+
+#### Generating TOML serialization checks from old tests
+
+Add `--generate toml` to the graph replay command for a trusted Python TOML
+writer. Marshal takes up to four selected base pytest items, keeps their fixture
+and parameter bindings, and copies the straight-line setup before the first
+assertion or control-flow statement into temporary tests. It looks for a table
+or array with an `as_string()` renderer and a receiver reachable through
+literal keys or indexes. It tries deleting, replacing or inserting a member,
+and deleting an array slice. If the seed supplies a comment on an `add_line`
+call, Marshal also tries a comment-only line, preserving a trailing formatting
+call when present. There are at most 20 edited cases and four controls.
+
+The independent reader, Python's `tomllib`, first reads the unmodified state.
+Marshal applies the proposed edit to that plain Python value, then checks the
+writer's new output against the resulting expectation. An unedited control
+must pass on both package revisions. An `introduced_oracle_failure` also
+requires identical parsed starting states across the controls and edits, a
+passing edited base case, a head mismatch, a changed line executed
+during the edit or render in either revision, and a fresh repeat of both
+controls and both edited runs. Missing setup, unsupported operations and
+baseline failures appear separately from findings. Look under
+`generated_checks` for counts and the original pytest node and operation for
+each finding. Use `--details` for individual controls and observations.
+Formatting differences that preserve the parsed value are outside this oracle.
 
 ## Concept registry & plan gate
 
@@ -842,6 +899,12 @@ on localhost / behind auth if you leave the token unset.
 | `MARSHAL_CLAUDE_PERMISSION_MODE` | _(unset)_ | Optional `--permission-mode` for the deep-review `claude -p` |
 | `CARGO_TARGET_DIR` | `~/.marshal/cargo-target` (in `run_deep_worker.sh`) | Shared cargo target so invariant builds are incremental, not cold |
 | `MARSHAL_DEEP_TIMEOUT_S` | `1800` (`3600` in `run_deep_worker.sh`) | Hard timeout per deep review |
+| `MARSHAL_DEEP_INLINE_DIFF` | `0` | Set to `1` to send a complete UTF-8 PR diff of up to 16 KiB to the dashboard reviewer's stdin. Other jobs use the usual Git lookup. Gate evidence records the delivery method and, for an attached diff, its byte count and SHA-256. |
+
+Completed dashboard deep reviews record elapsed time from worktree preparation through cleanup in
+`review_metrics.elapsed_ms`. For each model, `review_metrics.model_tokens` records ordinary input,
+cache reads, cache writes and output across the reviewer and its subagents. A null value means the
+CLI did not supply complete counters.
 
 `ci-scan` requires `zizmor`. Installing `.[ci]` is recommended; when it is
 absent, the command returns non-zero and emits `degraded: true`, pushing the

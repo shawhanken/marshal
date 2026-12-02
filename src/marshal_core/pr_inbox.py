@@ -146,18 +146,22 @@ def eligibility(mergeable_state, ci_state):
 
 
 def _db_reviews(session):
-    """(per_pr, by_sha) — DB gate_runs used only to enrich the displayed verdict for a
-    marker's reviewed sha. `per_pr` maps (repo, str(pr)) -> [(verdict, change_ref), ...] in
-    id order; `by_sha` is the flat [(verdict, change_ref), ...] list (many sweep gate-record
-    rows carry no repo/pr in evidence, so we can still match them by change_ref == sha)."""
+    """Index pinned PR verdicts separately from older rows with partial provenance."""
+    pinned: dict = {}
     per_pr: dict = {}
     by_sha: list = []
     for gr in session.scalars(select(GateRun).order_by(GateRun.id)):
+        scope = (gr.evidence or {}).get("review_scope")
+        if isinstance(scope, dict) and scope.get("kind") in ("commit", "pull_request"):
+            if scope["kind"] == "pull_request":
+                key = (scope.get("org"), scope.get("repo"), str(scope.get("pr")))
+                pinned.setdefault(key, []).append((gr.verdict, scope.get("head")))
+            continue
         by_sha.append((gr.verdict, gr.change_ref))
         s = Store.inbox_summary(gr.evidence)
         if s["repo"] and s["pr"] is not None:
             per_pr.setdefault((s["repo"], str(s["pr"])), []).append((gr.verdict, gr.change_ref))
-    return per_pr, by_sha
+    return pinned, per_pr, by_sha
 
 
 def _sha_match(ref, marker_sha) -> bool:
@@ -180,7 +184,7 @@ def _verdict_for(reviews: list, by_sha: list, marker_sha: str):
 
 def build_inbox(session, repos=None) -> list[dict]:
     repos = repos if repos is not None else bound_repos()
-    per_pr, by_sha = _db_reviews(session)
+    pinned, per_pr, by_sha = _db_reviews(session)
     prs = []
     for org, repo in repos:
         for pr in list_open_prs(org, repo):
@@ -195,7 +199,10 @@ def build_inbox(session, repos=None) -> list[dict]:
             reviewed_at_head = bool(marker) and bool(head_sha) and head_sha.startswith(marker)
             last_review = None
             if marker:
-                verdict = _verdict_for(per_pr.get((repo, str(num)), []), by_sha, marker)
+                scoped = pinned.get((org, repo, str(num)), [])
+                verdict = next((v for v, head in reversed(scoped) if _sha_match(head, marker)), None)
+                if verdict is None:
+                    verdict = _verdict_for(per_pr.get((repo, str(num)), []), by_sha, marker)
                 last_review = {"verdict": verdict, "reviewed_head": marker,
                                "stale": not reviewed_at_head}
 
